@@ -13,9 +13,14 @@ pub struct Config {
     /// Local port the Paper plugin connects to (127.0.0.1 only).
     #[serde(default = "default_port")]
     pub local_port: u16,
-    /// Public keys of the other homes. Stage 1: a fixed list instead of invites and votes.
+    /// Public keys of the other homes at the start: the first host list. Once the home has a saved
+    /// host list (`hosts.pb` in data_dir) this is ignored; the list then changes by invites and votes.
     #[serde(default)]
     pub peers: Vec<String>,
+    /// Where other homes can reach this one ("ip:port", the iroh UDP port), put in invite codes
+    /// and the host list. Optional with relays on; needed for tests without them.
+    #[serde(default)]
+    pub announce: Vec<String>,
     /// Use iroh's public relays and address lookup. Off = direct addresses only (tests on one LAN).
     #[serde(default = "yes")]
     pub use_relays: bool,

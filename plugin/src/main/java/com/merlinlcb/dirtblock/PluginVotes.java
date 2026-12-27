@@ -7,6 +7,8 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
+import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.event.HoverEvent;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.entity.Player;
@@ -73,6 +75,11 @@ final class PluginVotes implements Listener {
         CommandSender to = n.getRequestId() == 0 ? null : askers.remove(n.getRequestId());
         for (String line : n.getLinesList()) {
             Component c = Component.text("[Dirtblock] " + line, NamedTextColor.GOLD);
+            if (line.startsWith("Join code: ")) {
+                String cmd = line.substring("Join code: ".length());
+                c = c.clickEvent(ClickEvent.copyToClipboard(cmd))
+                        .hoverEvent(HoverEvent.showText(Component.text("Click to copy the join command")));
+            }
             if (to != null) {
                 to.sendMessage(c);
             } else if (n.getRequestId() == 0) {
@@ -85,7 +92,7 @@ final class PluginVotes implements Listener {
     /** Handles the plugin commands; false if the arguments are wrong. */
     boolean command(CommandSender sender, String sub, String[] args) {
         if (!sender.isOp() && !(sender instanceof ConsoleCommandSender)) {
-            sender.sendMessage("Only ops can propose, vote on or list plugins.");
+            sender.sendMessage("Only ops can use the plugin and host commands.");
             return true;
         }
         if (!plugin.link().connected()) {
@@ -150,6 +157,23 @@ final class PluginVotes implements Listener {
                 r.setKind("vote").setArg(args[1]).setFlag(yes);
                 setPlayer(r, voter);
             }
+            case "invite" -> {
+                if (!checkVoter(sender, voter)) return true;
+                r.setKind("invite");
+                setPlayer(r, voter);
+            }
+            case "unhost" -> {
+                if (n < 2) return false;
+                if (!checkVoter(sender, voter)) return true;
+                r.setKind("unhost").setArg(args[1]);
+                setPlayer(r, voter);
+            }
+            case "join" -> {
+                if (n < 2) return false;
+                // The code may be pasted with spaces or dashes in it.
+                r.setKind("join").setArg(String.join("", java.util.Arrays.copyOfRange(args, 1, n)));
+            }
+            case "hosts" -> r.setKind("hosts");
             default -> { return false; }
         }
         int id = nextId++;

@@ -78,19 +78,51 @@ cd plugin && ./gradlew build              # plugin/build/libs/dirtblock-0.1.0.ja
    home_id = "idaho"            # A short name for this home
    data_dir = "dirtblock-data"  # Holds secret.key; keep it private
    local_port = 25580           # Must match sync-port in plugins/Dirtblock/config.yml
-   peers = ["<public key of each other home>"]
+   peers = ["<public key of each other home>"]   # Only the first host list; see below
    # Optional:
+   # announce = ["203.0.113.5:40001"]          # Addresses other homes can reach this one at
    # iroh_port = 40001                         # Fixed UDP port, for a firewall rule
    # direct = ["<key>@203.0.113.5:40001"]      # Known address of a home
    # use_relays = false                        # LAN only
    ```
 
-3. `dirtblock-sync id` prints this home's public key; give it to the other homes for their
-   `peers` lists.
+3. `dirtblock-sync id` prints this home's public key. For the homes that start the world
+   together, list each other's keys in `peers`. A home added later joins with an invite instead
+   (see "Hosts and invites").
 4. Start `dirtblock-sync run`, then the Paper server. Either can start first; they reconnect.
 
 `/dirtblock status` shows whether the server is linked and who is playing at other homes.
 `/dirtblock getblock|setblock|drop|say` are test helpers.
+
+## Hosts and invites
+
+The hosts are the homes that share the world. The host list is signed and versioned, and kept in
+`data_dir/hosts.pb`. On first start it is made from `peers`; after that `peers` is ignored and the
+list changes only by a vote of the hosts.
+
+- `/dirtblock invite` (an op; from the console add `as <player>`) makes a one-use code, good for
+  24 hours. It names this home and up to two other linked hosts, with their addresses from
+  `announce`, so the new home knows where to call. The code is up to about 200 letters; click
+  the "Join code" line in chat to copy it.
+- The new home is set up as in "Run one home" with an empty `peers` and the same world, then runs
+  `/dirtblock join <code>` on its console. It asks the hosts in the code; they check the invite
+  and propose a host list with the new home added. The inviting home votes yes by itself.
+- The other hosts vote with `/dirtblock vote <id> yes|no`. Once more than half of the hosts say
+  yes, the new home gets the whole host history, links to every host and catches up on the
+  world.
+- `/dirtblock unhost <home>` proposes a list without that home; it needs the same majority. A
+  removed home is cut off by the others. A home cannot remove itself.
+- `/dirtblock hosts` lists the hosts (this home, linked, not linked), open proposals, and a join
+  that is waiting.
+- A host backs one new list at a time: to back another, vote no on the first. The first list to
+  reach a majority wins; the rest lapse. Votes are counted in stamp order, so every home that has
+  the same votes gets the same result.
+- An invite is refused if it is unknown, expired, already used by another home, or made by a home
+  that was not a host, and if the new home's `home_id` is already taken. The refusal says which;
+  for one that asking again will not fix, the new home stops and says so.
+- Plugin votes count the hosts at the time of each vote. If a host list change reaches a home
+  after votes that came after it, the plugin counts are redone, and an approval that no longer
+  holds is withdrawn with a notice (before it was installed, it is not installed).
 
 ## Plugins by vote
 
@@ -103,7 +135,7 @@ Every home runs the same extra plugins. A plugin goes in or out only by a vote o
 - `/dirtblock vote <id> yes|no` votes for this home. `/dirtblock plugins` lists proposals and
   what is installed here. `/dirtblock plugins retry <id>` tries again a plugin that crashed here.
 - From the console add `as <player>`, naming an op.
-- A proposal passes with a yes from a majority of homes (this home plus its `peers`), cast by at
+- A proposal passes with a yes from a majority of hosts (see "Hosts and invites"), cast by at
   least two different opped players, within 7 days. The proposing home votes yes. A later vote
   from a home replaces its earlier one.
 - Proposals and votes are signed with the home's key, travel in the change log and are counted
@@ -233,9 +265,11 @@ homes arriving in about 50 ms (p95); ticks under 1 ms throughout; all five world
 logs identical at the end.
 
 ## Not built yet
-- Invites and joining (`/dirtblock invite`, `/dirtblock join`): the host list is set by hand in
-  each home's `peers` today, and every home needs every other home's key.
 
+- A host list, once applied at a home, is not reversed. If votes reach two homes in very different
+  orders, they could apply different lists before the late votes arrive (it needs two lists open
+  at once and a near tie).
+- Join codes hold IPv4 addresses only, taken from `announce`; set it on homes that invite.
 - Host votes on long-split clashes (flagged and logged today; the later change stays).
 - Clash numbers are per home, and a clash may be logged more than once at one home when the other
   side changed the block several times.

@@ -6,7 +6,7 @@ description: Shares one live world between independent home servers.
 commands:
   dirtblock:
     description: Dirtblock status and tools
-    usage: /dirtblock [status|getblock x y z|setblock x y z data|drop x y z item [count]|say text|clashes [n]|restore n kept/lost|check [cx cz]|propose file.jar [noshare]|propose remove name|vote id yes/no|plugins [retry id]]
+    usage: /dirtblock [status|getblock x y z|setblock x y z data|drop x y z item [count]|say text|clashes [n]|restore n kept/lost|check [cx cz]|propose file.jar [noshare]|propose remove name|vote id yes/no|plugins [retry id]|hosts|invite|join code|unhost home]
     permission: dirtblock.admin
 permissions:
   dirtblock.admin:

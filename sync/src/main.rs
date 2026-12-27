@@ -10,6 +10,7 @@ mod config;
 mod files;
 mod frame;
 mod hlc;
+mod hosts;
 mod hub;
 mod install;
 mod local;
@@ -71,10 +72,28 @@ async fn main() -> Result<()> {
 async fn run(cfg: config::Config) -> Result<()> {
     let key = config::load_or_create_key(&cfg.data_dir)?;
     let store = store::Store::open(&cfg.data_dir)?;
-    let mut hosts = vec![key.public()];
-    for p in &cfg.peers {
-        hosts.push(p.trim().parse().with_context(|| format!("bad peer key {p:?}"))?);
-    }
+    let book = match hosts::load(&cfg.data_dir)? {
+        Some(history) => hosts::HostBook::from_history(history),
+        None => {
+            // The first host list: this home and the peers in its config.
+            let mut direct: std::collections::HashMap<String, Vec<String>> = Default::default();
+            for d in &cfg.direct {
+                if let Some((k, a)) = d.split_once('@') {
+                    direct.entry(k.trim().to_string()).or_default().push(a.trim().to_string());
+                }
+            }
+            let mut list = vec![pb::Host { home_id: cfg.home_id.clone(), public_key: key.public().as_bytes().to_vec(), addrs: cfg.announce.clone() }];
+            for p in &cfg.peers {
+                let k: iroh::PublicKey = p.trim().parse().with_context(|| format!("bad peer key {p:?}"))?;
+                if k != key.public() && !list.iter().any(|h| h.public_key == k.as_bytes()) {
+                    list.push(pb::Host { home_id: String::new(), public_key: k.as_bytes().to_vec(), addrs: direct.get(p.trim()).cloned().unwrap_or_default() });
+                }
+            }
+            let book = hosts::HostBook::genesis(list);
+            hosts::save(&cfg.data_dir, book.history())?;
+            book
+        }
+    };
     let files = std::sync::Arc::new(files::Files::open(&cfg.data_dir)?);
     let source = {
         let files = files.clone();
@@ -97,7 +116,7 @@ async fn run(cfg: config::Config) -> Result<()> {
         source,
     );
     installer.verify_current();
-    let hub = hub::Hub::new(cfg.home_id.clone(), store, key.clone(), hosts, files, installer);
+    let hub = hub::Hub::new(cfg.home_id.clone(), store, key.clone(), book, files, installer, cfg.data_dir.clone(), cfg.announce.clone());
     let endpoint = peers::bind(key, &cfg).await?;
     tracing::info!(home = %cfg.home_id, id = %endpoint.id(), port = cfg.local_port, "sync service up");
 

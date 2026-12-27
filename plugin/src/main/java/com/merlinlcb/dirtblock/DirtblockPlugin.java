@@ -416,7 +416,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 sender.sendMessage("HASH " + Long.toHexString(crc.getValue()) + " solid=" + solid);
             }
             case "hit" -> sender.sendMessage(combat.testHit(java.util.UUID.fromString(args[1]), Float.parseFloat(args[2])));
-            case "propose", "vote", "plugins" -> { return votes.command(sender, sub, args); }
+            case "propose", "vote", "plugins", "invite", "join", "unhost", "hosts" -> { return votes.command(sender, sub, args); }
             default -> { return false; }
         }
         return true;

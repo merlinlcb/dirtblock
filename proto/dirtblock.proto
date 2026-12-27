@@ -23,6 +23,8 @@ message Change {
     PluginProposal proposal = 11;
     Vote vote = 12;
     ContainerChange container = 13;
+    HostList hosts = 14;      // A proposed new host list
+    Invite invite = 15;
   }
 }
 // The day clock: from set_at_ms on, the time is full_time plus one tick per 50 ms of wall time.
@@ -129,8 +131,30 @@ message PluginProposal {
   string player_name = 14;    // Who proposed it, for showing
   bytes player_uuid = 15;
 }
-message Host { string home_id = 1; bytes public_key = 2; }
-message HostList { uint64 version = 1; repeated Host hosts = 2; bytes previous_sha256 = 3; }
+message Host {
+  string home_id = 1; bytes public_key = 2;
+  repeated string addrs = 3;  // "ip:port" to dial it at, if known (not part of the list's hash)
+}
+// A host list. Votes name its hash: version, previous list's hash and the sorted keys only.
+message HostList {
+  uint64 version = 1; repeated Host hosts = 2; bytes previous_sha256 = 3;
+  string proposed_by = 4;     // Home id
+  bytes proposer_key = 5;     // The proposing host, which signs the hash
+  bytes signature = 6;
+  int64 expires_at = 7;       // Votes stamped after this do not count
+  bytes invite_sha256 = 8;    // The invite this list answers (a join), if any
+  string reason = 9;          // Shown to the ops, e.g. "join oregon" or "remove texas"
+  Stamp approved_at = 10;     // Set locally once approved (history only, never sent in a change)
+}
+// The approved host lists, oldest first: saved by each home, and sent to a home that joins.
+message HostHistory { repeated HostList lists = 1; }
+// A host invited someone: the code holds the secret, the log holds its hash.
+message Invite {
+  bytes secret_sha256 = 1; int64 expires_at = 2;
+  string by_home = 3; bytes by_key = 4;
+  bytes player_uuid = 5; string player_name = 6;
+  bytes signature = 7;        // by_key over "dirtblock-invite/1" + secret_sha256 + expires_at
+}
 message Vote {
   bytes subject_sha256 = 1;   // Hash of a PluginProposal or HostList
   uint64 host_list_version = 2;
@@ -161,6 +185,7 @@ message Envelope {
     Mobs mobs = 13;
     Hit hit = 14;
     Links links = 15;             // Between sync services only
+    HostHistory welcome = 16;     // To a home whose join was approved
   }
 }
 
@@ -204,7 +229,11 @@ message Section {
 }
 
 // First frame each way on a connection
-message Hello { string home_id = 1; uint32 protocol = 2; }
+message Hello {
+  string home_id = 1; uint32 protocol = 2;
+  bytes invite = 3;                   // A joining home's invite secret
+  repeated string addrs = 4;          // Where the joining home can be dialed
+}
 
 // Kept by the game server inside each chunk (never sent): the stamp of the last change to each
 // block, so a late-arriving older change loses to the newer one already there.

@@ -6,11 +6,13 @@
 //! - A proposal is approved once more than half of all hosts vote yes, and at least two different
 //!   opped players cast those yes votes, all before it expires (7 days). Approval then stays.
 //! - Any home can check every signature itself against the host list, so all homes reach the same
-//!   answer from the same changes, in whatever order they arrive.
+//!   answer from the same changes, in whatever order they arrive. A vote counts only if its home
+//!   was a host when it was cast (the host list changes by vote too: see `hosts`).
 
 use crate::hlc;
-use crate::pb::{PluginProposal, Stamp, Vote};
-use iroh::{PublicKey, SecretKey, Signature};
+use crate::hosts::{self, HostBook};
+use crate::pb::{HostList, Invite, PluginProposal, Stamp, Vote};
+use iroh::SecretKey;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -56,11 +58,7 @@ pub fn sign_vote(key: &SecretKey, v: &mut Vote) {
     v.signature = key.sign(&vote_msg(v)).to_bytes().to_vec();
 }
 
-fn check(key_bytes: &[u8], sig: &[u8], msg: &[u8]) -> bool {
-    let (Ok(k), Ok(s)) = (<[u8; 32]>::try_from(key_bytes), <[u8; 64]>::try_from(sig)) else { return false };
-    let Ok(k) = PublicKey::from_bytes(&k) else { return false };
-    k.verify(msg, &Signature::from_bytes(&s)).is_ok()
-}
+use hosts::check;
 
 pub fn short(h: &[u8]) -> String {
     h.iter().take(4).map(|b| format!("{b:02x}")).collect()
@@ -109,116 +107,187 @@ pub enum Event {
     Proposed(Hash),
     Voted(Hash),
     Approved(Hash),
+    /// An approval that no longer holds: a host list change it was counted without arrived late.
+    Withdrawn(Hash),
+    HostProposed(Hash),
+    HostVoted(Hash),
+    /// A new host list was approved (its hash).
+    HostsChanged(Hash),
+}
+
+/// What a proposal id names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Plugin,
+    Hosts,
 }
 
 pub struct Registry {
-    hosts: HashSet<Vec<u8>>,
-    /// Version of the host list votes are cast against. Fixed at 1 until host-list votes exist.
-    pub host_list_version: u64,
+    pub book: HostBook,
     pub entries: HashMap<Hash, Entry>,
     /// Votes for proposals not seen yet.
     waiting: HashMap<Hash, Vec<(Stamp, Vote)>>,
 }
 
 impl Registry {
-    pub fn new(hosts: impl IntoIterator<Item = PublicKey>) -> Self {
-        Self {
-            hosts: hosts.into_iter().map(|k| k.as_bytes().to_vec()).collect(),
-            host_list_version: 1,
-            entries: HashMap::new(),
-            waiting: HashMap::new(),
-        }
+    pub fn new(book: HostBook) -> Self {
+        Self { book, entries: HashMap::new(), waiting: HashMap::new() }
     }
 
     pub fn host_count(&self) -> usize {
-        self.hosts.len()
+        self.book.current_keys().len()
     }
 
     /// Yes votes needed: more than half of all hosts.
     pub fn majority(&self) -> usize {
-        self.hosts.len() / 2 + 1
+        self.book.majority()
+    }
+
+    pub fn host_list_version(&self) -> u64 {
+        self.book.version()
     }
 
     pub fn is_host(&self, key: &[u8]) -> bool {
-        self.hosts.contains(key)
+        self.book.is_host(key)
     }
 
-    /// Signed by a host, and well formed.
+    /// Well formed and signed by the key it names. Whether that key belongs to a host is
+    /// checked when counting, against the host list of the moment.
     pub fn valid_proposal(&self, p: &PluginProposal) -> bool {
         let file_ok = p.remove || p.jar_sha256.len() == 32;
-        file_ok && !p.name.is_empty() && self.is_host(&p.proposer_key)
-            && check(&p.proposer_key, &p.signature, &proposal_msg(&subject(p)))
+        file_ok && !p.name.is_empty() && check(&p.proposer_key, &p.signature, &proposal_msg(&subject(p)))
     }
 
     pub fn valid_vote(&self, v: &Vote) -> bool {
-        v.subject_sha256.len() == 32 && v.player_uuid.len() == 16 && self.is_host(&v.host_key)
-            && check(&v.host_key, &v.signature, &vote_msg(v))
+        v.subject_sha256.len() == 32 && v.player_uuid.len() == 16 && check(&v.host_key, &v.signature, &vote_msg(v))
     }
 
-    pub fn add_proposal(&mut self, stamp: &Stamp, p: PluginProposal) -> Option<Event> {
+    pub fn add_proposal(&mut self, stamp: &Stamp, p: PluginProposal) -> Vec<Event> {
         if !self.valid_proposal(&p) {
             tracing::warn!(name = %p.name, from = %p.proposed_by, "ignored a plugin proposal with a bad signature");
-            return None;
+            return vec![];
         }
         let id = subject(&p);
         if self.entries.contains_key(&id) {
-            return None;
+            return vec![];
         }
         let votes = self.waiting.remove(&id).unwrap_or_default();
         self.entries.insert(id, Entry { proposal: p, stamp: stamp.clone(), votes, status: Status::Pending });
         let approved = self.recount(&id);
-        Some(if approved { Event::Approved(id) } else { Event::Proposed(id) })
+        vec![if approved { Event::Approved(id) } else { Event::Proposed(id) }]
     }
 
-    pub fn add_vote(&mut self, stamp: &Stamp, v: Vote) -> Option<Event> {
-        if !self.valid_vote(&v) {
-            tracing::warn!(home = %v.home_id, "ignored a vote with a bad signature or from a home not on the host list");
-            return None;
+    pub fn add_host_list(&mut self, stamp: &Stamp, l: HostList) -> Vec<Event> {
+        if !hosts::valid_list(&l) {
+            tracing::warn!(from = %l.proposed_by, "ignored a host list with a bad signature");
+            return vec![];
         }
-        let id: Hash = v.subject_sha256.as_slice().try_into().ok()?;
+        let Some(id) = self.book.add_proposal(stamp, l) else { return vec![] };
+        for (s, v) in self.waiting.remove(&id).unwrap_or_default() {
+            self.book.add_vote(&id, &s, v);
+        }
+        let mut out = vec![Event::HostProposed(id)];
+        out.extend(self.recount_hosts());
+        out
+    }
+
+    pub fn add_invite(&mut self, stamp: &Stamp, i: Invite) -> Vec<Event> {
+        if !hosts::valid_invite(&i) {
+            tracing::warn!(from = %i.by_home, "ignored an invite with a bad signature");
+            return vec![];
+        }
+        self.book.add_invite(stamp, i);
+        self.recount_hosts()
+    }
+
+    /// Approve host lists that have enough votes; plugin votes are then counted again.
+    fn recount_hosts(&mut self) -> Vec<Event> {
+        let changed = self.book.recount();
+        if changed.is_empty() {
+            return vec![];
+        }
+        let mut out: Vec<Event> = changed.into_iter().map(Event::HostsChanged).collect();
+        // Every plugin, approved ones too: votes that arrived before the host list they came
+        // after were counted with the wrong hosts. The count is the same at every home once each
+        // has the whole log.
+        let ids: Vec<Hash> = self.entries.keys().copied().collect();
+        for id in ids {
+            let was = matches!(self.entries[&id].status, Status::Approved(_));
+            let now = self.recount(&id);
+            if now && !was {
+                out.push(Event::Approved(id));
+            } else if was && !now {
+                out.push(Event::Withdrawn(id));
+            }
+        }
+        out
+    }
+
+    pub fn add_vote(&mut self, stamp: &Stamp, v: Vote) -> Vec<Event> {
+        if !self.valid_vote(&v) {
+            tracing::warn!(home = %v.home_id, "ignored a vote with a bad signature");
+            return vec![];
+        }
+        let Ok(id) = <Hash>::try_from(v.subject_sha256.as_slice()) else { return vec![] };
+        if self.book.proposals.contains_key(&id) {
+            if !self.book.add_vote(&id, stamp, v) {
+                return vec![];
+            }
+            let mut out = vec![Event::HostVoted(id)];
+            out.extend(self.recount_hosts());
+            return out;
+        }
         match self.entries.get_mut(&id) {
             Some(e) => {
                 if e.votes.iter().any(|(s, _)| s == stamp) {
-                    return None;
+                    return vec![];
                 }
                 e.votes.push((stamp.clone(), v));
                 let was = matches!(e.status, Status::Approved(_));
                 let now = self.recount(&id);
-                Some(if now && !was { Event::Approved(id) } else { Event::Voted(id) })
+                vec![if now && !was { Event::Approved(id) } else { Event::Voted(id) }]
             }
             None => {
                 self.waiting.entry(id).or_default().push((stamp.clone(), v));
-                None
+                vec![]
             }
         }
     }
 
     /// Work out a proposal's status from all its votes. True if it is approved.
     fn recount(&mut self, id: &Hash) -> bool {
-        let majority = self.majority();
-        let hosts = self.hosts.len();
+        let book = &self.book;
         let e = self.entries.get_mut(id).unwrap();
         let mut sorted = e.votes.clone();
         sorted.sort_by(|a, b| hlc::cmp(&a.0, &b.0));
-        // Replay in stamp order: approved at the first vote after which the rule held.
+        // Replay in stamp order: approved at the first vote after which the rule held, counting
+        // only the votes of homes that were hosts at that moment.
         let mut latest: HashMap<Vec<u8>, &Vote> = HashMap::new();
         let mut approved = None;
         for (s, v) in &sorted {
             if s.time_ms > e.proposal.expires_at {
                 break;
             }
+            let hosts_then = book.hosts_at(s);
+            if !hosts_then.contains(&v.host_key) {
+                continue;
+            }
             latest.insert(v.host_key.clone(), v);
-            let yes: Vec<&&Vote> = latest.values().filter(|v| v.approve).collect();
+            let majority = hosts_then.len() / 2 + 1;
+            let yes: Vec<&&Vote> = latest.iter().filter(|(k, v)| v.approve && hosts_then.contains(*k)).map(|(_, v)| v).collect();
             let players: HashSet<&[u8]> = yes.iter().map(|v| v.player_uuid.as_slice()).collect();
             if yes.len() >= majority && players.len() >= MIN_PLAYERS {
                 approved = Some(s.clone());
                 break;
             }
         }
+        let hosts = book.current_keys();
+        let majority = book.majority();
         e.status = match approved {
             Some(s) => Status::Approved(s),
             None => {
-                let no = latest.values().filter(|v| !v.approve).count();
+                let no = latest.iter().filter(|(k, v)| !v.approve && hosts.contains(*k)).count();
+                let hosts = hosts.len();
                 if hosts - no < majority {
                     Status::Rejected
                 } else if crate::hlc::wall_ms() > e.proposal.expires_at {
@@ -231,12 +300,24 @@ impl Registry {
         matches!(e.status, Status::Approved(_))
     }
 
-    /// Find a proposal by the start of its id (hex).
+    /// Find a plugin proposal by the start of its id (hex).
     pub fn find(&self, prefix: &str) -> Result<Hash, String> {
+        match self.find_any(prefix)? {
+            (Kind::Plugin, h) => Ok(h),
+            (Kind::Hosts, _) => Err(format!("{prefix} is a host list proposal, not a plugin.")),
+        }
+    }
+
+    /// Find a plugin or host list proposal by the start of its id (hex).
+    pub fn find_any(&self, prefix: &str) -> Result<(Kind, Hash), String> {
         let prefix = prefix.to_lowercase();
-        let hits: Vec<&Hash> = self.entries.keys().filter(|k| hex(&k[..]).starts_with(&prefix)).collect();
+        let mut hits: Vec<(Kind, Hash)> = self.entries.keys().filter(|k| hex(&k[..]).starts_with(&prefix)).map(|h| (Kind::Plugin, *h)).collect();
+        hits.extend(self.book.find(&prefix).into_iter().map(|h| (Kind::Hosts, h)));
+        if prefix.is_empty() {
+            return Err("Give the proposal's id.".into());
+        }
         match hits.as_slice() {
-            [one] => Ok(**one),
+            [one] => Ok(*one),
             [] => Err(format!("No proposal starts with {prefix}.")),
             _ => Err(format!("More than one proposal starts with {prefix}; give more of the id.")),
         }
@@ -293,6 +374,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pb::change::Body;
 
     fn st(t: i64, home: &str) -> Stamp {
         Stamp { time_ms: t, counter: 0, home_id: home.into() }
@@ -305,7 +387,8 @@ mod tests {
 
     fn setup(n: usize) -> Setup {
         let keys: Vec<SecretKey> = (0..n).map(|_| SecretKey::generate()).collect();
-        let reg = Registry::new(keys.iter().map(|k| k.public()));
+        let book = HostBook::genesis(keys.iter().map(|k| crate::pb::Host { public_key: k.public().as_bytes().to_vec(), ..Default::default() }).collect());
+        let reg = Registry::new(book);
         Setup { keys, reg }
     }
 
@@ -339,13 +422,75 @@ mod tests {
 
     fn now() -> i64 { crate::hlc::wall_ms() }
 
+    fn host(k: &SecretKey) -> crate::pb::Host {
+        crate::pb::Host { public_key: k.public().as_bytes().to_vec(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_joiner_replaying_history_counts_votes_by_the_hosts_of_their_time() {
+        let t0 = now();
+        let Setup { keys, mut reg } = setup(3);
+        let new: Vec<SecretKey> = (0..2).map(|_| SecretKey::generate()).collect();
+        // Plugin approved by 2 of 3 hosts with two players.
+        let p = proposal(&keys[0], "Foo", 1, t0);
+        let pid = subject(&p);
+        let mut log: Vec<(Stamp, Body)> = vec![(st(t0, "h0"), Body::Proposal(p))];
+        log.push((st(t0 + 1, "h0"), Body::Vote(vote(&keys[0], &pid, true, 7))));
+        log.push((st(t0 + 2, "h1"), Body::Vote(vote(&keys[1], &pid, true, 8))));
+        // Then the hosts grow to five (2 of 3 yes).
+        let mut l = crate::pb::HostList {
+            version: 2,
+            hosts: keys.iter().chain(new.iter()).map(host).collect(),
+            previous_sha256: crate::hosts::list_hash(reg.book.current()).to_vec(),
+            expires_at: t0 + crate::hosts::EXPIRY_MS,
+            ..Default::default()
+        };
+        crate::hosts::sign_list(&keys[2], &mut l);
+        let lid = crate::hosts::list_hash(&l);
+        log.push((st(t0 + 10, "h2"), Body::Hosts(l)));
+        log.push((st(t0 + 11, "h2"), Body::Vote(vote(&keys[2], &lid, true, 9))));
+        log.push((st(t0 + 12, "h0"), Body::Vote(vote(&keys[0], &lid, true, 7))));
+        // A second plugin after the change: 2 yes is no longer a majority of 5.
+        let q = proposal(&keys[0], "Bar", 2, t0);
+        let qid = subject(&q);
+        log.push((st(t0 + 20, "h0"), Body::Proposal(q)));
+        log.push((st(t0 + 21, "h0"), Body::Vote(vote(&keys[0], &qid, true, 7))));
+        log.push((st(t0 + 22, "h1"), Body::Vote(vote(&keys[1], &qid, true, 8))));
+
+        let apply = |reg: &mut Registry, order: &[usize]| {
+            for &i in order {
+                let (s, b) = log[i].clone();
+                match b {
+                    Body::Proposal(p) => { reg.add_proposal(&s, p); }
+                    Body::Vote(v) => { reg.add_vote(&s, v); }
+                    Body::Hosts(l) => { reg.add_host_list(&s, l); }
+                    _ => unreachable!(),
+                }
+            }
+        };
+        let fwd: Vec<usize> = (0..log.len()).collect();
+        apply(&mut reg, &fwd);
+        assert_eq!(reg.book.version(), 2);
+        assert_eq!(reg.entries[&pid].status, Status::Approved(st(t0 + 2, "h1")));
+        assert_eq!(reg.entries[&qid].status, Status::Pending);
+        // A new home replays the same log in another order (as a catch-up might deliver it).
+        let mut fresh = setup(0).reg;
+        fresh.book = HostBook::genesis(keys.iter().map(host).collect());
+        let mut rev = fwd.clone();
+        rev.reverse();
+        apply(&mut fresh, &rev);
+        assert_eq!(fresh.book.version(), 2);
+        assert_eq!(fresh.entries[&pid].status, Status::Approved(st(t0 + 2, "h1")));
+        assert_eq!(fresh.entries[&qid].status, Status::Pending);
+    }
+
     #[test]
     fn majority_of_hosts_and_two_players() {
         let t0 = now();
         let Setup { keys, mut reg } = setup(3);
         let p = proposal(&keys[0], "Foo", 1, t0);
         let id = subject(&p);
-        assert_eq!(reg.add_proposal(&st(t0, "h0"), p), Some(Event::Proposed(id)));
+        assert_eq!(reg.add_proposal(&st(t0, "h0"), p), vec![Event::Proposed(id)]);
         // One host says yes: not a majority of 3
         reg.add_vote(&st(t0 + 1, "h0"), vote(&keys[0], &id, true, 7));
         assert_eq!(reg.entries[&id].status, Status::Pending);
@@ -353,7 +498,7 @@ mod tests {
         reg.add_vote(&st(t0 + 2, "h1"), vote(&keys[1], &id, true, 7));
         assert_eq!(reg.entries[&id].status, Status::Pending);
         // That host changes its vote to a different opped player: approved
-        assert_eq!(reg.add_vote(&st(t0 + 3, "h1"), vote(&keys[1], &id, true, 8)), Some(Event::Approved(id)));
+        assert_eq!(reg.add_vote(&st(t0 + 3, "h1"), vote(&keys[1], &id, true, 8)), vec![Event::Approved(id)]);
         assert!(matches!(reg.entries[&id].status, Status::Approved(_)));
         assert_eq!(reg.active().len(), 1);
         // Approval stays even if a host later says no
@@ -372,7 +517,7 @@ mod tests {
         // Votes before the proposal
         reg.add_vote(&st(t0 + 2, "h2"), b);
         reg.add_vote(&st(t0 + 1, "h0"), a);
-        assert_eq!(reg.add_proposal(&st(t0, "h0"), p), Some(Event::Approved(id)));
+        assert_eq!(reg.add_proposal(&st(t0, "h0"), p), vec![Event::Approved(id)]);
     }
 
     #[test]
@@ -384,16 +529,17 @@ mod tests {
         let id = subject(&p);
         reg.add_proposal(&st(t0, "h0"), p);
         reg.add_vote(&st(t0 + 1, "h0"), vote(&keys[0], &id, true, 1));
-        // A key not on the host list
-        assert_eq!(reg.add_vote(&st(t0 + 2, "x"), vote(&outsider, &id, true, 2)), None);
+        // A key not on the host list: kept, but not counted
+        reg.add_vote(&st(t0 + 2, "x"), vote(&outsider, &id, true, 2));
+        assert_eq!(reg.entries[&id].status, Status::Pending);
         // A host's key named, but signed by someone else
         let mut forged = vote(&outsider, &id, true, 2);
         forged.host_key = keys[1].public().as_bytes().to_vec();
-        assert_eq!(reg.add_vote(&st(t0 + 3, "h1"), forged), None);
+        assert_eq!(reg.add_vote(&st(t0 + 3, "h1"), forged), vec![]);
         // A real vote altered after signing (no -> yes)
         let mut altered = vote(&keys[2], &id, false, 2);
         altered.approve = true;
-        assert_eq!(reg.add_vote(&st(t0 + 4, "h2"), altered), None);
+        assert_eq!(reg.add_vote(&st(t0 + 4, "h2"), altered), vec![]);
         assert_eq!(reg.entries[&id].status, Status::Pending);
     }
 
@@ -403,9 +549,7 @@ mod tests {
         let Setup { keys, mut reg } = setup(2);
         let mut p = proposal(&keys[0], "Foo", 1, t0);
         p.jar_sha256 = vec![9; 32]; // a different file than the one signed
-        assert_eq!(reg.add_proposal(&st(t0, "h0"), p), None);
-        let outsider = SecretKey::generate();
-        assert_eq!(reg.add_proposal(&st(t0, "x"), proposal(&outsider, "Foo", 1, t0)), None);
+        assert_eq!(reg.add_proposal(&st(t0, "h0"), p), vec![]);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Links between homes over iroh.
 //!
 //! Each side of a connection opens two one-way streams: lane 0 for reliable frames (it starts
-//! with a Hello), lane 1 for live frames. Only keys on the host list may connect.
+//! with a Hello), lane 1 for live frames. Only keys on the host list may link. A key not on it
+//! that shows an invite is held as a guest (sent nothing of the world) while the hosts vote on
+//! adding it; once they approve it is sent the host lists and links like any other host.
 //!
 //! One link per pair: the newest connection to a peer replaces any older one. The home with the
 //! smaller key dials at once; the other dials only after a few seconds without a link. That
@@ -43,7 +45,7 @@ pub async fn bind(key: SecretKey, cfg: &Config) -> Result<Endpoint> {
 struct Net {
     endpoint: Endpoint,
     hub: Hub,
-    allowed: Arc<HashSet<EndpointId>>,
+    allowed: Arc<Mutex<HashSet<EndpointId>>>,
     /// The current link to each peer, by a per-process connection number.
     links: Arc<Mutex<HashMap<EndpointId, (u64, Connection)>>>,
     next_link: Arc<std::sync::atomic::AtomicU64>,
@@ -55,10 +57,6 @@ const SECOND_DIALER_WAIT: Duration = Duration::from_secs(3);
 const RESYNC: Duration = Duration::from_secs(5);
 
 pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
-    let mut allowed = HashSet::new();
-    for p in &cfg.peers {
-        allowed.insert(EndpointId::from_str(p.trim()).with_context(|| format!("bad peer key {p:?}"))?);
-    }
     let mut direct: HashMap<EndpointId, Vec<SocketAddr>> = HashMap::new();
     for d in &cfg.direct {
         let (k, a) = d.split_once('@').context("direct entries look like <key>@<ip:port>")?;
@@ -67,18 +65,17 @@ pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
     let net = Net {
         endpoint: endpoint.clone(),
         hub,
-        allowed: Arc::new(allowed),
+        allowed: Arc::new(Mutex::new(HashSet::new())),
         links: Arc::new(Mutex::new(HashMap::new())),
         next_link: Arc::new(std::sync::atomic::AtomicU64::new(1)),
     };
 
     tokio::spawn(fetch_loop(net.clone()));
-    let me = endpoint.id();
-    for peer in net.allowed.iter().copied() {
-        let first = me.as_bytes() < peer.as_bytes();
-        let addrs = direct.get(&peer).cloned().unwrap_or_default();
-        tokio::spawn(dial_loop(net.clone(), peer, addrs, first));
-    }
+    // Fill `allowed` before accepting anyone.
+    let first_hosts = net.hub.watch_hosts().borrow().clone();
+    *net.allowed.lock().unwrap() = first_hosts.iter().filter_map(|h| key_of(&h.public_key)).collect();
+    tokio::spawn(manage_hosts(net.clone(), direct));
+    tokio::spawn(join_loop(net.clone()));
 
     while let Some(incoming) = endpoint.accept().await {
         let net = net.clone();
@@ -91,9 +88,10 @@ pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
                 Err(e) => return tracing::debug!("incoming failed: {e:#}"),
             };
             let peer = conn.remote_id();
-            if !net.allowed.contains(&peer) {
-                tracing::warn!(%peer, "refused a key that is not on the host list");
-                conn.close(1u32.into(), b"not on host list");
+            if !net.allowed.lock().unwrap().contains(&peer) {
+                if let Err(e) = guest(net, conn).await {
+                    tracing::info!(%peer, "guest link ended: {e:#}");
+                }
                 return;
             }
             if let Err(e) = serve(net, conn).await {
@@ -102,6 +100,189 @@ pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
         });
     }
     Ok(())
+}
+
+fn key_of(b: &[u8]) -> Option<EndpointId> {
+    EndpointId::from_bytes(&<[u8; 32]>::try_from(b).ok()?).ok()
+}
+
+/// Keep one dial loop per host on the current list; close links to homes taken off it.
+async fn manage_hosts(net: Net, direct: HashMap<EndpointId, Vec<SocketAddr>>) {
+    let mut rx = net.hub.watch_hosts();
+    let mut dials: HashMap<EndpointId, tokio::task::JoinHandle<()>> = HashMap::new();
+    let me = net.endpoint.id();
+    loop {
+        let hosts = rx.borrow_and_update().clone();
+        let mut want: HashMap<EndpointId, Vec<SocketAddr>> = HashMap::new();
+        for h in &hosts {
+            let Some(k) = key_of(&h.public_key) else { continue };
+            let mut addrs: Vec<SocketAddr> = h.addrs.iter().filter_map(|a| a.parse().ok()).collect();
+            addrs.extend(direct.get(&k).cloned().unwrap_or_default());
+            addrs.dedup();
+            want.insert(k, addrs);
+        }
+        *net.allowed.lock().unwrap() = want.keys().copied().collect();
+        let gone: Vec<EndpointId> = dials.keys().filter(|k| !want.contains_key(*k)).copied().collect();
+        for k in gone {
+            tracing::info!(peer = %k, "no longer a host: closing its link");
+            if let Some(d) = dials.remove(&k) {
+                d.abort();
+            }
+            if let Some((_, c)) = net.links.lock().unwrap().get(&k) {
+                c.close(4u32.into(), b"removed from the host list");
+            }
+        }
+        for (k, addrs) in want {
+            if k == me || dials.contains_key(&k) {
+                continue;
+            }
+            let first = me.as_bytes() < k.as_bytes();
+            dials.insert(k, tokio::spawn(dial_loop(net.clone(), k, addrs, first)));
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// A key not on the host list connected. If it shows a valid invite, hold it (sending nothing of
+/// the world) until the hosts approve or refuse it; then send the host lists, or say why not.
+async fn guest(net: Net, conn: Connection) -> Result<()> {
+    let peer = conn.remote_id();
+    let hello = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut r = conn.accept_uni().await?;
+            let mut lane = [0u8; 1];
+            tokio::io::AsyncReadExt::read_exact(&mut r, &mut lane).await?;
+            if lane[0] != 0 {
+                continue;
+            }
+            match frame::read(&mut r).await? {
+                Some(Envelope { body: Some(Body::Hello(h)) }) => return anyhow::Ok(h),
+                _ => anyhow::bail!("did not start with Hello"),
+            }
+        }
+    })
+    .await
+    .context("no Hello")??;
+    if let Err(why) = net.hub.guest_hello(peer, &hello) {
+        tracing::warn!(%peer, home = %hello.home_id, "refused a home not on the host list: {why}");
+        conn.close(1u32.into(), why.as_bytes());
+        return Ok(());
+    }
+    tracing::info!(%peer, home = %hello.home_id, "a home waits to join while the hosts vote");
+    loop {
+        match net.hub.guest_state(peer) {
+            crate::hub::GuestState::Approved => {
+                let mut s = conn.open_uni().await?;
+                s.write_all(&[0]).await?;
+                s.write_all(&frame::encode(&net.hub.welcome())).await?;
+                s.finish()?;
+                tracing::info!(%peer, home = %hello.home_id, "sent the host lists to the home that joined");
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                    _ = conn.closed() => {}
+                }
+                conn.close(0u32.into(), b"welcome");
+                return Ok(());
+            }
+            crate::hub::GuestState::Refused(why) => {
+                conn.close(1u32.into(), why.as_bytes());
+                return Ok(());
+            }
+            crate::hub::GuestState::Waiting => {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    e = conn.closed() => anyhow::bail!("left: {e}"),
+                }
+            }
+        }
+    }
+}
+
+/// While this home has a join code: ask the hosts in it, one at a time, until one sends the host
+/// lists that include this home.
+async fn join_loop(net: Net) {
+    let mut rx = net.hub.watch_join();
+    let mut last_note = String::new();
+    loop {
+        let code = rx.borrow_and_update().clone();
+        if let Some(code) = code {
+            match crate::hosts::decode_code(&code) {
+                None => net.hub.join_note("The saved join code is not valid; run /dirtblock join again.".into()),
+                Some(c) => {
+                    for (key, addrs) in &c.hosts {
+                        match try_join(&net, *key, addrs, &c.secret).await {
+                            Ok(()) => break,
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                tracing::info!(peer = %key, "joining: {msg}");
+                                // Say why once, if a host refused (not for a home that is just away).
+                                // Some answers will not change by asking again: stop and say so.
+                                let last = ["expired", "used by another", "already called", "not a host", "home_id of up to"];
+                                if msg.contains("refused") && last.iter().any(|w| msg.contains(w)) {
+                                    net.hub.join_give_up(format!("Joining stopped: {msg}. Fix that, then run /dirtblock join again (with a new code if the old one is used or expired)."));
+                                    break;
+                                }
+                                if msg.contains("refused") && msg != last_note {
+                                    net.hub.join_note(format!("Joining: {msg}"));
+                                    last_note = msg;
+                                }
+                            }
+                        }
+                        if rx.borrow().is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if rx.borrow().is_some() {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                    r = rx.changed() => if r.is_err() { return },
+                }
+                continue;
+            }
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn try_join(net: &Net, key: EndpointId, addrs: &[SocketAddr], secret: &[u8]) -> Result<()> {
+    let addr = EndpointAddr::from_parts(key, addrs.iter().copied().map(TransportAddr::Ip));
+    let conn = tokio::time::timeout(Duration::from_secs(15), net.endpoint.connect(addr, ALPN)).await.context("no answer")??;
+    let mut l0 = conn.open_uni().await?;
+    l0.write_all(&[0]).await?;
+    let mut l1 = conn.open_uni().await?;
+    l1.write_all(&[1]).await?;
+    let hello = Hello {
+        home_id: net.hub.home_id().to_string(),
+        protocol: PROTOCOL,
+        invite: secret.to_vec(),
+        addrs: net.hub.announce().to_vec(),
+    };
+    l0.write_all(&frame::encode(&Envelope { body: Some(Body::Hello(hello)) })).await?;
+    loop {
+        let mut r = tokio::select! {
+            r = conn.accept_uni() => r?,
+            e = conn.closed() => anyhow::bail!("refused: {e}"),
+        };
+        let mut lane = [0u8; 1];
+        tokio::io::AsyncReadExt::read_exact(&mut r, &mut lane).await?;
+        if lane[0] != 0 {
+            continue;
+        }
+        while let Some(env) = frame::read(&mut r).await? {
+            if let Some(Body::Welcome(h)) = env.body {
+                net.hub.welcomed(key, h).map_err(|e| anyhow::anyhow!("refused the host lists: {e}"))?;
+                conn.close(0u32.into(), b"thanks");
+                return Ok(());
+            }
+        }
+        anyhow::bail!("the host closed its lane without sending the host lists");
+    }
 }
 
 async fn dial_loop(net: Net, peer: EndpointId, addrs: Vec<SocketAddr>, first: bool) {
@@ -157,7 +338,7 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> 
     reliable.write_all(&[0]).await?;
     live.write_all(&[1]).await?;
     let hello = Envelope {
-        body: Some(Body::Hello(Hello { home_id: net.hub.home_id().to_string(), protocol: PROTOCOL })),
+        body: Some(Body::Hello(Hello { home_id: net.hub.home_id().to_string(), protocol: PROTOCOL, addrs: net.hub.announce().to_vec(), ..Default::default() })),
     };
     reliable.write_all(&frame::encode(&hello)).await?;
     let have = Envelope { body: Some(Body::Have(net.hub.have())) };
@@ -229,7 +410,11 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> 
                     anyhow::ensure!(h.protocol == PROTOCOL, "peer speaks protocol {}", h.protocol);
                     tracing::info!(%peer, home = %h.home_id, "linked to home");
                     *peer_home.lock().unwrap() = Some(h.home_id.clone());
-                    hub.linked(&h.home_id);
+                    hub.linked(peer, h);
+                    if !h.invite.is_empty() {
+                        // A joined home that missed its welcome: send the host lists again.
+                        hub.send_to(peer, &hub.welcome());
+                    }
                     continue;
                 }
                 let home = peer_home.lock().unwrap().clone().unwrap_or_default();
