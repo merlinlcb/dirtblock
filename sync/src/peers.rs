@@ -404,7 +404,12 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> 
             };
             match out.to {
                 Some(to) if to != peer => continue,
-                Some(_) => caught_up = true,
+                Some(_) => {
+                    // A frame for this peer alone on the reliable lane is its catch-up.
+                    if out.lane == Lane::Reliable {
+                        caught_up = true;
+                    }
+                }
                 None if out.from == Some(peer) => continue,
                 None if out.lane == Lane::Reliable && !caught_up => continue,
                 None => {

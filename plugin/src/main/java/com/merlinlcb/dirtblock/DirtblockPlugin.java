@@ -49,6 +49,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private SharedMobs mobs;
     private Combat combat;
     private Machines machines;
+    private Snapshots snapshots;
     private volatile boolean reconnected;
     private boolean wasConnected;
     boolean debug;
@@ -56,6 +57,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     SyncLink link() { return link; }
     RemotePlayers remote() { return remote; }
     Maintenance maintenance() { return maintenance; }
+    Applied applied() { return applied; }
+    Snapshots snapshots() { return snapshots; }
     Backups backups() {
         return backups;
     }
@@ -77,6 +80,12 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     SharedSigns signs() { return signs; }
     SharedTiles tiles() { return tiles; }
     SharedMobs mobs() { return mobs; }
+
+    /** Before any world loads: put a downloaded world copy in place, if there is one. */
+    @Override
+    public void onLoad() {
+        Snapshots.installAtStart(getDataFolder().toPath(), getServer().getWorldContainer().toPath(), getLogger());
+    }
 
     @Override
     public void onEnable() {
@@ -141,6 +150,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         backups = new Backups(this);
         rollback = new Rollback(this);
         votes = new PluginVotes(this);
+        snapshots = new Snapshots(this);
         getServer().getPluginManager().registerEvents(votes, this);
         getServer().getPluginManager().registerEvents(this, this);
         Bukkit.getScheduler().runTaskTimer(this, this::tick, 1L, 1L);
@@ -253,7 +263,10 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             case HELLO -> hlc.setHomeId(env.getHello().getHomeId());
             case CHECK -> checker.receive(env.getCheck());
             case SECTIONS -> checker.receive(env.getSections());
-            case NOTICE -> votes.receive(env.getNotice());
+            case NOTICE -> {
+                snapshots.receive(env.getNotice());
+                votes.receive(env.getNotice());
+            }
             case AREAS -> protect.receive(env.getAreas());
             case HOMES -> protect.receive(env.getHomes());
             case MAINTENANCE -> maintenance.set(env.getMaintenance().getOn(), env.getMaintenance().getReason());
@@ -606,7 +619,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             }
             case "hit" -> sender.sendMessage(combat.testHit(java.util.UUID.fromString(args[1]), Float.parseFloat(args[2])));
             case "propose", "vote", "plugins", "invite", "join", "unhost", "hosts", "maintenance", "netcut",
-                 "claim", "unclaim", "areas", "accept", "decline", "homeof", "testjoin", "testmove", "compact" -> { return votes.command(sender, sub, args); }
+                 "claim", "unclaim", "areas", "accept", "decline", "homeof", "testjoin", "testmove", "compact", "snapshot" -> { return votes.command(sender, sub, args); }
             // Test helper: could this player (uuid, or "none" for the world itself) change this block?
             case "cando" -> {
                 if (args.length < 5) return false;

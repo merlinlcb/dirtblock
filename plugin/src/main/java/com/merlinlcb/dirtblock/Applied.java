@@ -50,6 +50,11 @@ final class Applied {
         return true;
     }
 
+    /** Every seq up to this, per home, is in the world (for a world copy). */
+    synchronized Map<String, Long> upTo() {
+        return new HashMap<>(upTo);
+    }
+
     synchronized Have have() {
         Have.Builder h = Have.newBuilder().putAllSeen(upTo);
         // Only on the first link after starting: later links (the sync service restarted) find

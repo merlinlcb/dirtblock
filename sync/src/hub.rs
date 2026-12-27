@@ -18,6 +18,7 @@ use crate::hosts::{self, HostBook};
 use crate::plugins::{self, Event, Kind, Registry, Status};
 use crate::land::{self, Land};
 use crate::store::Store;
+use crate::snapshot::{self, Snapshots};
 use crate::pb::{self, change, envelope::Body, Envelope, Stamp};
 use iroh::{EndpointId, PublicKey, SecretKey};
 use std::collections::HashMap;
@@ -71,6 +72,12 @@ struct State {
     peer_have: HashMap<String, (HashMap<String, u64>, i64)>,
     /// Linked homes' names by key, for hosts listed without a name.
     peer_names: HashMap<Vec<u8>, String>,
+    /// World copies: this host's, and the one this home is joining from (crate::snapshot).
+    snaps: Snapshots,
+    /// When this home, joining, first asked a linked host for a world copy.
+    snap_asked: Option<std::time::Instant>,
+    /// The game server's Minecraft version, from its ready request.
+    game_version: String,
 }
 
 /// A home not heard from for this long no longer holds back trimming (the long-split limit:
@@ -209,6 +216,9 @@ impl Hub {
                 moves: HashMap::new(),
                 peer_have: HashMap::new(),
                 peer_names: HashMap::new(),
+                snaps: Snapshots::open(&data_dir),
+                snap_asked: None,
+                game_version: String::new(),
             })),
             home_id,
             key,
@@ -241,6 +251,12 @@ impl Hub {
     /// A reliable frame for one peer only.
     pub fn send_to(&self, peer: EndpointId, env: &Envelope) {
         let _ = self.to_peers.send(Outbound { from: None, to: Some(peer), lane: Lane::Reliable, bytes: Arc::new(frame::encode(env)), origin: None });
+    }
+
+    /// A frame for one peer only, on the live lane: it does not count as the peer's catch-up, so
+    /// changes keep being held back from it (a home joining from a world copy).
+    fn send_live_to(&self, peer: EndpointId, env: &Envelope) {
+        let _ = self.to_peers.send(Outbound { from: None, to: Some(peer), lane: Lane::Live, bytes: Arc::new(frame::encode(env)), origin: None });
     }
 
     pub fn home_id(&self) -> &str {
@@ -327,6 +343,10 @@ impl Hub {
         let waiting = std::mem::take(&mut st.notices);
         if !waiting.is_empty() {
             Self::notify(&mut st, 0, waiting);
+        }
+        // A world copy still waiting to be put in place (the game server stopped before it could).
+        if st.snaps.install.is_some() {
+            self.send_install(&mut st);
         }
     }
 
@@ -578,13 +598,49 @@ impl Hub {
                 drop(st);
                 self.links.lock().unwrap().theirs.insert(peer_home.to_string(), l.homes.iter().cloned().collect());
             }
+            Some(Body::SnapshotAsk(_)) => {
+                // Our newest copy whose files are all here, or none.
+                let info = st.snaps.list.iter().rev().find(|i| {
+                    [&i.zip_sha256, &i.kept_sha256].iter().all(|h| snapshot::hash_of(h).is_some_and(|h| self.files.has(&h)))
+                }).cloned();
+                tracing::info!(home = %peer_home, has = info.is_some(), "a joining home asked for a world copy");
+                drop(st);
+                self.send_live_to(peer, &Envelope { body: Some(Body::SnapshotOffer(pb::SnapshotOffer { info })) });
+            }
+            Some(Body::SnapshotOffer(o)) => {
+                if !matches!(st.snaps.joining, Some(None)) {
+                    return; // chosen already, or not joining
+                }
+                match o.info.clone().filter(|i| i.zip_sha256.len() == 32 && i.kept_sha256.len() == 32) {
+                    Some(info) => {
+                        let mb = (info.zip_size + info.kept_size).div_ceil(1024 * 1024);
+                        let mut lines = vec![format!("Downloading a copy of the world from {peer_home} ({mb} MB, made by {}).", info.made_by)];
+                        if !info.game_version.is_empty() && !st.game_version.is_empty() && info.game_version != st.game_version {
+                            lines.push(format!("Note: that copy was made on Minecraft {}, and this server runs {}.", info.game_version, st.game_version));
+                        }
+                        st.snaps.set_joining(Some(Some(info)));
+                        Self::notify(&mut st, 0, lines);
+                    }
+                    None => {
+                        st.snaps.nones.insert(peer_home.to_string());
+                        // Every other host said no (a host that never answers: SNAP_ASK_FOR).
+                        let me = self.key.public();
+                        let others = st.registry.book.current().hosts.iter().filter(|h| h.public_key != me.as_bytes()).count();
+                        if st.snaps.nones.len() >= others {
+                            self.snap_fallback(&mut st, "No linked home has a world copy yet");
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
 
     /// What this home holds, to send a peer right after Hello.
     pub fn have(&self) -> pb::Have {
-        pb::Have { seen: self.state.lock().unwrap().store.have(), own_after: None, wall_ms: hlc::wall_ms(), report: false }
+        let st = self.state.lock().unwrap();
+        // Joining from a world copy: no catch-up until the copy is in the log's place.
+        pb::Have { seen: st.store.have(), own_after: None, wall_ms: hlc::wall_ms(), report: st.snaps.joining.is_some() }
     }
 
     /// Frames to send a peer right after it connects: who is playing here now.
@@ -604,6 +660,10 @@ impl Hub {
             let mut st = self.state.lock().unwrap();
             if st.registry.book.learn(peer.as_bytes(), peer_home, &hello.addrs) {
                 Self::save_hosts(&st, &self.data_dir);
+            }
+            if matches!(st.snaps.joining, Some(None)) {
+                st.snap_asked.get_or_insert_with(std::time::Instant::now);
+                self.send_live_to(peer, &Envelope { body: Some(Body::SnapshotAsk(pb::SnapshotAsk {})) });
             }
         }
         let new = {
@@ -783,7 +843,7 @@ impl Hub {
             }
             return;
         }
-        let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { request_id, lines, restore: vec![] })) };
+        let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { request_id, lines, ..Default::default() })) };
         Self::send_game(st, &env);
     }
 
@@ -794,7 +854,7 @@ impl Hub {
         if restore.is_empty() || st.game.is_none() {
             return;
         }
-        let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { request_id: 0, lines: vec![], restore })) };
+        let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { restore, ..Default::default() })) };
         Self::send_game(st, &env);
     }
 
@@ -994,11 +1054,20 @@ impl Hub {
     /// Shared files this home should hold but does not: (hash, largest allowed size).
     pub fn missing_files(&self) -> Vec<(plugins::Hash, u64)> {
         let st = self.state.lock().unwrap();
-        st.registry.wanted_files().into_iter().filter(|(h, _)| !self.files.has(h)).collect()
+        let mut want = st.registry.wanted_files();
+        if let Some(Some(i)) = &st.snaps.joining {
+            for (h, n) in [(&i.zip_sha256, i.zip_size), (&i.kept_sha256, i.kept_size)] {
+                if let Some(h) = snapshot::hash_of(h) {
+                    want.push((h, n));
+                }
+            }
+        }
+        want.into_iter().filter(|(h, _)| !self.files.has(h)).collect()
     }
 
     pub fn shareable(&self, h: &plugins::Hash) -> bool {
-        self.state.lock().unwrap().registry.shareable(h)
+        let st = self.state.lock().unwrap();
+        st.registry.shareable(h) || st.snaps.holds(h)
     }
 
     pub fn file_note(&self, line: String) {
@@ -1014,6 +1083,7 @@ impl Hub {
         if !notes.is_empty() {
             st.notices.extend(notes);
         }
+        self.watch_snapshot(&mut st);
     }
 
     fn request(&self, st: &mut State, r: pb::PluginRequest) {
@@ -1021,6 +1091,9 @@ impl Hub {
         let lines = match r.kind.as_str() {
             "ready" => {
                 st.installer.ready();
+                if !r.version.is_empty() {
+                    st.game_version = r.version.clone();
+                }
                 // Remind the ops of proposals this home has not voted on.
                 let me = self.key.public().as_bytes().to_vec();
                 let open: Vec<String> = st
@@ -1086,6 +1159,26 @@ impl Hub {
                 }
             }
             "compact" => self.compact_locked(st),
+            "snapshot" => self.start_snapshot(st),
+            "snapshotstart" => {
+                // The game saved the world: this is what it holds. Our own changes so far are in it.
+                let mut covers = snapshot::parse_covers(&r.arg);
+                covers.insert(self.home_id.clone(), st.next_seq - 1);
+                st.snaps.making = Some((covers, hlc::wall_ms(), std::time::Instant::now()));
+                return;
+            }
+            "snapshotmade" => self.snapshot_made(st, &r),
+            "snapshotfailed" => {
+                st.snaps.making = None;
+                vec![format!("Making the world copy failed: {}", r.arg)]
+            }
+            "snapshotgot" => {
+                if st.snaps.install.is_none() {
+                    return;
+                }
+                st.snaps.set_install(None);
+                vec!["The world copy is in place. This home now shares the world.".into()]
+            }
             "maintenance" => vec![if st.paused { "Maintenance mode: on (frozen until contact is back).".into() } else { "Maintenance mode: off.".into() }],
             "list" => self.list(st),
             "retry" => match st.registry.find(&r.arg) {
@@ -1403,11 +1496,17 @@ impl Hub {
             }
         }
         let code = hosts::encode_code(&hosts::Code { secret: secret.to_vec(), hosts: entries });
-        vec![
+        let mut lines = vec![
             format!("Invite made for 24 hours, for one home. On the new home's server console, run:"),
             format!("Join code: /dirtblock join {code}"),
-            "The new home must use the same world seed. Then the hosts vote; it starts sharing once more than half say yes.".into(),
-        ]
+            "Then the hosts vote; once more than half say yes, the new home downloads a copy of the world and starts sharing.".into(),
+        ];
+        // The new home starts from the newest copy: make one if ours is over a day old.
+        let fresh = st.snaps.newest().is_some_and(|i| hlc::wall_ms() - i.made_at_ms < 24 * 3600 * 1000);
+        if !fresh && st.game.is_some() && st.snaps.making.is_none() {
+            lines.extend(self.start_snapshot(st));
+        }
+        lines
     }
 
     fn join(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
@@ -1597,7 +1696,10 @@ impl Hub {
         Self::save_hosts(&st, &self.data_dir);
         let _ = std::fs::remove_file(self.data_dir.join("join.code"));
         let cur = st.registry.book.current().clone();
-        Self::notify(&mut st, 0, vec![format!("This home has joined. Hosts: {}. Catching up on the shared world now.", Self::host_names(&cur))]);
+        Self::notify(&mut st, 0, vec![format!("This home has joined. Hosts: {}. Asking them for a copy of the world.", Self::host_names(&cur))]);
+        // From here on, wait for a world copy instead of catching up (crate::snapshot).
+        st.snaps.set_joining(Some(None));
+        st.snap_asked = None;
         drop(st);
         self.join_tx.send_replace(None);
         self.hosts_tx.send_replace(cur.hosts);
@@ -1850,5 +1952,187 @@ impl Hub {
             }
             None => vec![format!("Nobody called {} is waiting to move here.", r.arg)],
         }
+    }
+}
+
+// ---- World copies for joining homes (crate::snapshot) ----
+
+/// A joining home waits this long after first asking before it gives up on a copy.
+const SNAP_ASK_FOR: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+
+impl Hub {
+    /// Ask the game server to save the world and zip it.
+    fn start_snapshot(&self, st: &mut State) -> Vec<String> {
+        if let Some((_, _, since)) = &st.snaps.making {
+            if since.elapsed() < snapshot::MAKING_FOR {
+                return vec!["A world copy is being made already.".into()];
+            }
+        }
+        if st.game.is_none() || !st.game_ready {
+            return vec!["The game server is not connected, so no world copy can be made now.".into()];
+        }
+        if st.snaps.joining.is_some() || st.snaps.install.is_some() {
+            return vec!["This home is still joining: it cannot make a world copy until its own is in place.".into()];
+        }
+        st.snaps.making = Some((HashMap::new(), 0, std::time::Instant::now()));
+        let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { make_snapshot: true, ..Default::default() })) };
+        Self::send_game(st, &env);
+        vec!["Making a world copy for joining homes (the world saves; this can take a minute).".into()]
+    }
+
+    /// Timer: make a copy when the newest is older than `max_age_ms`. Only hosts do.
+    pub fn maybe_snapshot(&self, max_age_ms: i64) {
+        let mut st = self.state.lock().unwrap();
+        if !st.registry.is_host(self.key.public().as_bytes()) || st.snaps.making.is_some() || !st.game_ready {
+            return;
+        }
+        // A home on its own has no one to join it yet; an invite makes a copy when needed.
+        if st.registry.book.current_keys().len() < 2 {
+            return;
+        }
+        if st.snaps.newest().is_some_and(|i| hlc::wall_ms() - i.made_at_ms < max_age_ms) {
+            return;
+        }
+        let lines = self.start_snapshot(&mut st);
+        for l in lines {
+            tracing::info!("{l}");
+        }
+    }
+
+    /// The game server wrote the zip: store it and the kept log, off the lock.
+    fn snapshot_made(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
+        let Some((covers, made_at, _)) = st.snaps.making.clone().filter(|(_, t, _)| *t != 0) else {
+            return vec!["A world copy arrived that was not asked for; ignoring it.".into()];
+        };
+        let all = match st.store.missing(&HashMap::new(), None, None) {
+            Ok(a) => a,
+            Err(e) => {
+                st.snaps.making = None;
+                return vec![format!("Making the world copy failed: reading the change log: {e:#}")];
+            }
+        };
+        let kept = snapshot::kept_part(all, &covers);
+        let hub = self.clone();
+        let zip = std::path::PathBuf::from(&r.path);
+        let version = r.version.clone();
+        std::thread::spawn(move || {
+            let made = (|| -> anyhow::Result<pb::SnapshotInfo> {
+                let tmp = hub.data_dir.join("snapshot-kept.tmp");
+                snapshot::write_log(&tmp, &kept)?;
+                let (kh, kn) = hub.files.add(&tmp)?;
+                let _ = std::fs::remove_file(&tmp);
+                let (zh, zn) = hub.files.add(&zip)?;
+                let _ = std::fs::remove_file(&zip);
+                Ok(pb::SnapshotInfo {
+                    zip_sha256: zh.to_vec(), zip_size: zn, kept_sha256: kh.to_vec(), kept_size: kn,
+                    made_by: hub.home_id.clone(), made_at_ms: made_at, covers: covers.clone(), game_version: version,
+                })
+            })();
+            let mut st = hub.state.lock().unwrap();
+            st.snaps.making = None;
+            let line = match made {
+                Ok(info) => {
+                    let line = format!("World copy made: {} MB, with {} kept changes. Joining homes start from it.", (info.zip_size + info.kept_size).div_ceil(1024 * 1024), kept.len());
+                    match st.snaps.add(info, &hub.files) {
+                        Ok(()) => line,
+                        Err(e) => format!("Saving the world copy list failed: {e:#}"),
+                    }
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&zip);
+                    format!("Making the world copy failed: {e:#}")
+                }
+            };
+            Self::notify(&mut st, 0, vec![line]);
+        });
+        vec![]
+    }
+
+    /// Joining: give up on a copy and catch up from the change log the old way.
+    fn snap_fallback(&self, st: &mut State, why: &str) {
+        st.snaps.set_joining(None);
+        st.snap_asked = None;
+        Self::notify(st, 0, vec![format!("{why}: catching up on the shared world from the change log instead (slower for an old world).")]);
+        let have = pb::Have { seen: st.store.have(), own_after: None, wall_ms: hlc::wall_ms(), report: false };
+        self.send_peers(None, Lane::Reliable, &Envelope { body: Some(Body::Have(have)) });
+    }
+
+    /// Every few seconds while joining: give up on a silent wait, or put a fetched copy in place.
+    fn watch_snapshot(&self, st: &mut State) {
+        match st.snaps.joining.clone() {
+            Some(None) => {
+                if st.snap_asked.is_some_and(|t| t.elapsed() > SNAP_ASK_FOR) {
+                    self.snap_fallback(st, "No host answered with a world copy");
+                }
+            }
+            Some(Some(info)) => {
+                let (Some(zh), Some(kh)) = (snapshot::hash_of(&info.zip_sha256), snapshot::hash_of(&info.kept_sha256)) else { return };
+                if self.files.has(&zh) && self.files.has(&kh) {
+                    if let Err(e) = self.install_snapshot(st, info) {
+                        tracing::error!("putting the world copy in the log's place failed: {e:#}");
+                        let _ = std::fs::remove_file(self.files.path(&kh));
+                        let _ = std::fs::remove_file(self.files.path(&zh));
+                        self.snap_fallback(st, &format!("The world copy could not be used ({e:#})"));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Both files are here: add the kept changes, count the copy as held, and hand the world to
+    /// the game server to put in place at its next start.
+    fn install_snapshot(&self, st: &mut State, info: pb::SnapshotInfo) -> anyhow::Result<()> {
+        let kh = snapshot::hash_of(&info.kept_sha256).unwrap();
+        let kept = snapshot::read_log(&self.files.path(&kh))?;
+        let mut added = 0;
+        for c in kept {
+            let Some(s) = c.stamp.clone() else { continue };
+            if s.home_id == self.home_id || st.store.has(&s.home_id, c.home_seq) || st.store.has_stamp(&s) {
+                continue;
+            }
+            // From another home: checked like any change that arrives.
+            match &c.body {
+                Some(change::Body::Proposal(p)) if st.registry.valid_proposal(p) => drop(st.registry.add_proposal(&s, p.clone())),
+                Some(change::Body::Clash(p)) if plugins::valid_clash(p) => drop(st.registry.add_clash(&s, p.clone())),
+                Some(change::Body::Vote(v)) if st.registry.valid_vote(v) => drop(st.registry.add_vote(&s, v.clone())),
+                Some(change::Body::Hosts(l)) if hosts::valid_list(l) => drop(st.registry.add_host_list(&s, l.clone())),
+                Some(change::Body::Invite(i)) if hosts::valid_invite(i) => drop(st.registry.add_invite(&s, i.clone())),
+                Some(change::Body::Registration(r)) if land::valid_home(r) => drop(st.land.add_home(&s, r.clone())),
+                Some(change::Body::Claim(cl)) if land::valid_claim(cl) => st.land.add_claim(&s, cl.clone()),
+                Some(change::Body::Player(_)) => {}
+                _ => continue, // a bad signature, or a kind the kept log never holds
+            }
+            st.hlc.observe(&s);
+            st.store.append(&c)?;
+            added += 1;
+        }
+        // Our own changes are not counted as held: this home's log has them, or never made them.
+        let mut base = info.covers.clone();
+        base.remove(&self.home_id);
+        st.store.set_base(&base)?;
+        st.snaps.set_joining(None);
+        st.snap_asked = None;
+        st.snaps.set_install(Some(info));
+        tracing::info!(kept = added, "world copy added to the log; catching up from it");
+        Self::notify(st, 0, vec!["World copy downloaded. The game server restarts now to put it in place.".into()]);
+        self.send_install(st);
+        self.send_homes(st);
+        // Now catch up on everything since the copy.
+        let have = pb::Have { seen: st.store.have(), own_after: None, wall_ms: hlc::wall_ms(), report: false };
+        self.send_peers(None, Lane::Reliable, &Envelope { body: Some(Body::Have(have)) });
+        Ok(())
+    }
+
+    /// Tell the game server to put the world copy in place (at its next start).
+    fn send_install(&self, st: &mut State) {
+        let Some(info) = st.snaps.install.clone() else { return };
+        let Some(zh) = snapshot::hash_of(&info.zip_sha256) else { return };
+        let path = self.files.path(&zh);
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let mut covers = info.covers.clone();
+        covers.remove(&self.home_id);
+        let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { install_zip: path.display().to_string(), install_covers: covers, ..Default::default() })) };
+        Self::send_game(st, &env);
     }
 }

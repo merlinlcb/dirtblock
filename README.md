@@ -118,8 +118,9 @@ cd plugin && ./gradlew build              # plugin/build/libs/dirtblock-0.1.0.ja
 
 ## Run one home
 
-1. Paper 26.3 with `online-mode=true` and the plugin in `plugins/`. Every home needs the same
-   world, so start from a copy of it.
+1. Paper 26.3 with `online-mode=true` and the plugin in `plugins/`. The homes that start the
+   world together need the same world, so start from a copy of it. A home that joins later can
+   start with any world: it downloads a copy (see "World copies for joining homes").
 2. Make a `dirtblock-sync.toml`:
 
    ```toml
@@ -134,6 +135,7 @@ cd plugin && ./gradlew build              # plugin/build/libs/dirtblock-0.1.0.ja
    # use_relays = false                        # LAN only
    # pause_after_secs = 20                     # Silence before checking the internet
    # internet_check = ["1.1.1.1:443"]          # Addresses that prove the internet works
+   # snapshot_every_hours = 168                # How often a host makes a world copy
    ```
 
 3. `dirtblock-sync id` prints this home's public key. For the homes that start the world
@@ -154,12 +156,12 @@ list changes only by a vote of the hosts.
   24 hours. It names this home and up to two other linked hosts, with their addresses from
   `announce` (one IPv4 and one IPv6 address each), so the new home knows where to call. The code
   is a few hundred letters at most; click the "Join code" line in chat to copy it.
-- The new home is set up as in "Run one home" with an empty `peers` and the same world, then runs
+- The new home is set up as in "Run one home" with an empty `peers` and any world, then runs
   `/dirtblock join <code>` on its console. It asks the hosts in the code; they check the invite
   and propose a host list with the new home added. The inviting home votes yes by itself.
 - The other hosts vote with `/dirtblock vote <id> yes|no`. Once more than half of the hosts say
-  yes, the new home gets the whole host history, links to every host and catches up on the
-  world.
+  yes, the new home gets the whole host history, links to every host and downloads a copy of the
+  world (see below), then catches up on the changes made after it.
 - Votes are counted in stamp order, the same at every home. If two lists are open at once and a
   vote arrives late with an earlier stamp that changes which list won, a home that applied the
   other list switches to the winner (the server log says so).
@@ -176,6 +178,26 @@ list changes only by a vote of the hosts.
 - Plugin votes count the hosts at the time of each vote. If a host list change reaches a home
   after votes that came after it, the plugin counts are redone, and an approval that no longer
   holds is withdrawn with a notice (before it was installed, it is not installed).
+
+## World copies for joining homes
+
+A joining home starts from a copy of the world instead of replaying the whole log.
+
+- A host makes a copy every `snapshot_every_hours` (default 168, one week), and when it makes an
+  invite and its newest copy is over a day old. `/dirtblock snapshot` (an op, or the console)
+  makes one now. Saving pauses while the world is zipped; play goes on.
+- A copy is the world folders plus the shared plugin files (clock, player saves, gone items), and
+  the kept changes (votes, host lists, invites, land claims, registrations, newest player saves).
+  It records how far it covers each home's changes. Each host keeps its 2 newest copies.
+- When a joining home is let in, it asks the hosts for their newest copy and downloads it (both
+  files are checked by hash, like plugin downloads). The game server then stops. Start it again:
+  on start the copy is put in place, and the old world is kept in `dirtblock-replaced-<time>/`.
+  The home then catches up on changes made after the copy.
+- If no host has a copy (or none answers within 3 minutes), the home catches up from the log as
+  before.
+- If the copy was made on a different game version, the joining home is told.
+- Blocks changed by players at the new home before it joins are in its log, and are shared once it
+  joins. Join before building there.
 
 ## Plugins by vote
 
@@ -441,8 +463,3 @@ no vote is needed. The owner's own server never seals it.
 | Contact back | The homes swap missed changes. Once that home has caught this one up, the area opens. |
 
 Players registered to the area's home are let through as usual, even while their home is down.
-
-## Not built yet
-
-- World snapshots for joiners (option B in [docs/compaction.md](docs/compaction.md)): a new
-  home still replays the whole (trimmed) log from the seed. Waiting on your decision.

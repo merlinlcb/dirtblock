@@ -1,6 +1,6 @@
 # Trimming the change log
 
-Status: **A and C are built. B is not built** and waits on question 1 below.
+Status: **A, B and C are built.** Question 1 was answered yes (joiners download a copy).
 
 - **C** (built): container machine moves are grouped, one change per container per batch
   (20 ticks, 1 s). The 2-hour soak wrote 5.5 MB per home where the old rate gave about 16 MB.
@@ -65,6 +65,15 @@ except governance can go, once every home is past S.
 - Cost: joiners download a world (tens to hundreds of MB) instead of starting from the
   seed. Needs the same signed-digest checks as plugin downloads.
 - Risk: medium. "Every home agrees" needs a vote or a quorum like the plugin approvals.
+
+**Built as:** a single host makes a copy (not a vote): the world zip plus a "kept" file of the
+changes that are never trimmed (proposals, votes, host lists, invites, claims, clashes,
+registrations, the newest save per player). The copy records, per home, the last change it covers;
+`sync/src/snapshot.rs` holds the list (2 newest kept). A joining home downloads both files by hash,
+adds the kept changes, marks everything up to the covers as held (`changes.base`, see `Store`),
+and the plugin puts the world in place on the next start (`Snapshots.java`). If no host has a
+copy, it catches up from the log. Tests: `.test/e2e/snapshot.sh`, and `join.sh` for the fallback.
+Log entries before a copy are not deleted yet: trimming still follows A.
 
 ### C. Store hopper moves differently (makes either option cheaper)
 

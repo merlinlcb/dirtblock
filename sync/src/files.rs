@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const REQUEST_TAG: u8 = b'F';
 const NOT_HERE: u64 = u64::MAX;
-const MAX_FILE: u64 = 256 * 1024 * 1024;
+const MAX_FILE: u64 = 16 * 1024 * 1024 * 1024; // World copies are big
 
 pub struct Files {
     dir: PathBuf,

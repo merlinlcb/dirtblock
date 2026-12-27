@@ -52,6 +52,9 @@ pub struct Config {
     /// How often to trim the change log of changes later ones replaced (0: only on request).
     #[serde(default = "default_compact_every")]
     pub compact_every_hours: u64,
+    /// How old a host's newest world copy for joining homes may get before it makes another (0: only on request or invite).
+    #[serde(default = "default_snapshot_every")]
+    pub snapshot_every_hours: u64,
     /// Test only: accept `netcut` requests, which drop and refuse every link to other homes.
     #[serde(default)]
     pub test_hooks: bool,
@@ -62,6 +65,10 @@ pub struct Config {
 
 fn default_have_report() -> u64 {
     300
+}
+
+fn default_snapshot_every() -> u64 {
+    168
 }
 
 fn default_compact_every() -> u64 {

@@ -60,6 +60,7 @@ final class PluginVotes implements Listener {
     public void onLoad(ServerLoadEvent e) {
         loaded = true;
         sendReady();
+        plugin.snapshots().startedUp();
     }
 
     /** The link came back (the sync service restarted): say ready again. */
@@ -68,7 +69,7 @@ final class PluginVotes implements Listener {
     }
 
     private void sendReady() {
-        plugin.link().send(Envelope.newBuilder().setRequest(PluginRequest.newBuilder().setKind("ready")).build(), true); // never spooled for a later start
+        plugin.link().send(Envelope.newBuilder().setRequest(PluginRequest.newBuilder().setKind("ready").setVersion(Bukkit.getMinecraftVersion())).build(), true); // never spooled for a later start
     }
 
     void receive(PluginNotice n) {
@@ -209,6 +210,7 @@ final class PluginVotes implements Listener {
             case "unclaim" -> r.setKind("unclaim");
             case "areas" -> r.setKind("areas");
             case "compact" -> r.setKind("compact");
+            case "snapshot" -> r.setKind("snapshot");
             case "accept", "decline" -> {
                 if (n < 2) return false;
                 r.setKind(sub).setArg(args[1]);

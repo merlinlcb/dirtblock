@@ -226,6 +226,8 @@ message Envelope {
     Areas areas = 19;             // Sync service to its own game server only
     PlayerHomes homes = 20;       // Sync service to its own game server only
     MoveAsk move_ask = 21;        // Between sync services: a player asks to move home
+    SnapshotAsk snapshot_ask = 22;     // Between sync services: a joining home asks for a world copy
+    SnapshotOffer snapshot_offer = 23; // Between sync services: the answer
   }
 }
 
@@ -325,6 +327,9 @@ message PluginRequest {
 message PluginNotice {
   uint32 request_id = 1; repeated string lines = 2;
   repeated ClashProposal restore = 3; // Approved by the hosts: put these back if still standing
+  bool make_snapshot = 4;             // Save the world and zip it as a world copy for joining homes
+  string install_zip = 5;             // A world copy to put in place at the next start (an absolute path)
+  map<string, uint64> install_covers = 6; // What that copy holds from each home: its applied.properties
 }
 
 // Mobs (and other shared entities) in the chunks one home runs. The home of the nearest player
@@ -357,3 +362,18 @@ message Hit {
   double from_x = 7; double from_z = 8;   // Where the hit came from, for knockback
   string target_home = 9;                 // Who decides it (empty: whoever runs the target)
 }
+
+// A world copy for joining homes: the world folders and Dirtblock's shared files, as saved at one
+// moment, plus every change up to then that is never trimmed (votes, host lists, invites, claims,
+// player homes, the newest save of each player). A home that starts from it catches up from
+// `covers` on. Both files are fetched like plugin files, by SHA-256.
+message SnapshotInfo {
+  bytes zip_sha256 = 1; uint64 zip_size = 2;
+  bytes kept_sha256 = 3; uint64 kept_size = 4;
+  string made_by = 5; int64 made_at_ms = 6;
+  map<string, uint64> covers = 7;   // Per home: every change up to this seq is in the copy
+  string game_version = 8;          // Minecraft version that saved it
+}
+message SnapshotAsk {}
+message SnapshotOffer { SnapshotInfo info = 1; }   // No info: this host has no copy
+message SnapshotList { repeated SnapshotInfo list = 1; }

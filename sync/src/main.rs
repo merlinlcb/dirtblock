@@ -19,6 +19,7 @@ mod land;
 mod maint;
 mod peers;
 mod plugins;
+mod snapshot;
 mod store;
 
 #[allow(dead_code)]
@@ -154,15 +155,20 @@ async fn run(cfg: config::Config) -> Result<()> {
     }
     tokio::spawn(maint::run(hub.clone(), std::time::Duration::from_secs(cfg.pause_after_secs), cfg.internet_check.clone()));
     {
-        // Tell the other homes what this one holds now and then, and trim the log once a day.
+        // Tell the other homes what this one holds now and then, trim the log once a day, and keep a
+        // recent world copy for joining homes.
         let hub = hub.clone();
         let (report, every) = (cfg.have_report_secs.max(1), cfg.compact_every_hours * 3600);
+        let snap_ms = cfg.snapshot_every_hours as i64 * 3600 * 1000;
         tokio::spawn(async move {
             let started = std::time::Instant::now();
             let mut last = 0u64;
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(report)).await;
                 hub.report_have();
+                if snap_ms > 0 {
+                    hub.maybe_snapshot(snap_ms);
+                }
                 let up = started.elapsed().as_secs();
                 if every > 0 && up - last >= every {
                     last = up;

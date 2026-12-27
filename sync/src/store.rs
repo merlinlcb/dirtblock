@@ -35,6 +35,19 @@ pub struct Store {
     /// home -> highest seq with every seq from 1 up to it held
     contiguous: HashMap<String, u64>,
     latest: Option<Stamp>,
+    /// home -> every seq up to this is held without being in the log: it is in the world copy this
+    /// home started from (crate::snapshot). Kept in `changes.base`.
+    base: HashMap<String, u64>,
+}
+
+fn read_base(path: &Path) -> HashMap<String, u64> {
+    let Ok(text) = std::fs::read_to_string(path) else { return HashMap::new() };
+    text.lines()
+        .filter_map(|l| {
+            let (home, seq) = l.rsplit_once(' ')?;
+            Some((home.to_string(), seq.parse().ok()?))
+        })
+        .collect()
 }
 
 impl Store {
@@ -51,7 +64,8 @@ impl Store {
         file.try_lock().map_err(|_| {
             anyhow::anyhow!("{} is in use by another dirtblock-sync; stop it first", path.display())
         })?;
-        let mut store = Store { dir: dir.to_path_buf(), file, end: 0, index: HashMap::new(), stamps: HashSet::new(), contiguous: HashMap::new(), latest: None };
+        let base = read_base(&dir.join("changes.base"));
+        let mut store = Store { dir: dir.to_path_buf(), file, end: 0, index: HashMap::new(), stamps: HashSet::new(), contiguous: base.clone(), latest: None, base };
 
         let mut rd = BufReader::new(store.file.try_clone()?);
         rd.seek(SeekFrom::Start(0))?;
@@ -101,7 +115,33 @@ impl Store {
     }
 
     pub fn has(&self, home: &str, seq: u64) -> bool {
-        self.index.get(home).is_some_and(|m| m.contains_key(&seq))
+        seq <= self.base.get(home).copied().unwrap_or(0) || self.index.get(home).is_some_and(|m| m.contains_key(&seq))
+    }
+
+    /// Count every change up to `base` as held (they are in the world copy this home starts from),
+    /// and save that beside the log.
+    pub fn set_base(&mut self, base: &HashMap<String, u64>) -> Result<()> {
+        let mut text = String::new();
+        for (home, seq) in base {
+            text.push_str(&format!("{home} {seq}\n"));
+        }
+        let path = self.dir.join("changes.base");
+        let tmp = self.dir.join("changes.base.tmp");
+        std::fs::write(&tmp, text)?;
+        File::open(&tmp)?.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        for (home, &seq) in base {
+            let b = self.base.entry(home.clone()).or_insert(0);
+            *b = (*b).max(seq);
+            let top = self.contiguous.entry(home.clone()).or_insert(0);
+            *top = (*top).max(seq);
+            if let Some(seqs) = self.index.get(home) {
+                while seqs.contains_key(&(*top + 1)) {
+                    *top += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether a change with exactly this stamp is held already.
@@ -284,6 +324,24 @@ mod tests {
         drop(s);
         let s = Store::open(&dir).unwrap();
         assert_eq!(s.have().get("a"), Some(&5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base_counts_as_held() {
+        let dir = tmp("base");
+        let mut s = Store::open(&dir).unwrap();
+        s.append(&change("a", 2, 20)).unwrap(); // a vote kept below the copy
+        s.append(&change("a", 6, 60)).unwrap(); // arrived early, after the copy
+        s.set_base(&HashMap::from([("a".to_string(), 5)])).unwrap();
+        assert_eq!(s.have().get("a"), Some(&6));
+        assert!(s.has("a", 3) && s.has("a", 6) && !s.has("a", 7));
+        // A home that holds up to 5 is sent only 6.
+        assert_eq!(s.missing(&HashMap::from([("a".to_string(), 5)]), None, None).unwrap().len(), 1);
+        drop(s);
+        let s = Store::open(&dir).unwrap();
+        assert_eq!(s.have().get("a"), Some(&6));
+        assert!(s.has("a", 3));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

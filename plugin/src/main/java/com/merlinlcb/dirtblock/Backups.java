@@ -89,11 +89,9 @@ final class Backups {
         Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "save-off");
         Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "save-all flush");
         Path root = Bukkit.getWorldContainer().toPath().toAbsolutePath().normalize();
-        List<Path> found = new ArrayList<>();
-        for (World w : Bukkit.getWorlds()) found.add(levelFolder(w.getWorldFolder().toPath().toAbsolutePath().normalize()));
+        List<Path> found = new ArrayList<>(worldFolders());
         found.add(plugin.getDataFolder().toPath().toAbsolutePath().normalize());
-        // A world folder may sit inside another (dimensions inside the level folder): keep the outer one.
-        List<Path> folders = found.stream().distinct().filter(f -> found.stream().noneMatch(o -> !o.equals(f) && f.startsWith(o))).toList();
+        List<Path> folders = outer(found);
         Path zip = dir.resolve("dirtblock-" + LocalDateTime.now().format(NAME) + ".zip");
         String msg = "Backup started: " + zip;
         plugin.getLogger().info(msg);
@@ -124,12 +122,31 @@ final class Backups {
     }
 
     /** The folder with level.dat that holds this world (its dimension folder may be inside it). */
-    private static Path levelFolder(Path world) {
+    static Path levelFolder(Path world) {
         for (Path p = world; p != null; p = p.getParent()) if (Files.exists(p.resolve("level.dat"))) return p;
         return world;
     }
 
+    /** Every world's level folder, outer ones only (a dimension folder may sit inside another). */
+    static List<Path> worldFolders() {
+        List<Path> found = new ArrayList<>();
+        for (World w : Bukkit.getWorlds()) found.add(levelFolder(w.getWorldFolder().toPath().toAbsolutePath().normalize()));
+        return outer(found);
+    }
+
+    static List<Path> outer(List<Path> found) {
+        return found.stream().distinct().filter(f -> found.stream().noneMatch(o -> !o.equals(f) && f.startsWith(o))).toList();
+    }
+
     private int write(Path tmp, Path root, List<Path> folders) throws IOException {
+        return zip(tmp, root, folders, f -> f.startsWith(dir), plugin.getLogger(), "Backup");
+    }
+
+    /**
+     * Zip the files in these folders, named by their path from {@code root} (or from the folder's
+     * parent, for a folder outside it). Skips session.lock and whatever {@code skip} says.
+     */
+    static int zip(Path tmp, Path root, List<Path> folders, java.util.function.Predicate<Path> skip, java.util.logging.Logger log, String what) throws IOException {
         int n = 0;
         try (OutputStream out = Files.newOutputStream(tmp); ZipOutputStream z = new ZipOutputStream(out)) {
             for (Path folder : folders) {
@@ -139,13 +156,13 @@ final class Backups {
                     all = s.filter(Files::isRegularFile).sorted().toList();
                 }
                 for (Path f : all) {
-                    if (f.startsWith(dir) || f.getFileName().toString().equals("session.lock")) continue;
+                    if (skip.test(f) || f.getFileName().toString().equals("session.lock")) continue;
                     String name = (f.startsWith(root) ? root.relativize(f) : folder.getParent().relativize(f)).toString().replace('\\', '/');
                     z.putNextEntry(new ZipEntry(name));
                     try {
                         Files.copy(f, z);
                     } catch (IOException e) {
-                        plugin.getLogger().warning("Backup: skipped " + f + ": " + e);
+                        log.warning(what + ": skipped " + f + ": " + e);
                     }
                     z.closeEntry();
                     n++;
