@@ -68,6 +68,10 @@ final class LocalWatcher implements Listener {
     /** What breaking a touched block dropped. */
     private final Map<Block, List<UUID>> drops = new HashMap<>();
     private boolean checkScheduled;
+    private static final int PER_TICK = 4000;
+    private long bigWarned;
+    /** How many ticks each block has been seen mid-push. */
+    private final Map<Block, Integer> movingTries = new HashMap<>();
 
     LocalWatcher(DirtblockPlugin plugin) {
         this.plugin = plugin;
@@ -351,7 +355,9 @@ final class LocalWatcher implements Listener {
         }
         if (!checkScheduled) {
             checkScheduled = true;
-            Bukkit.getScheduler().runTask(plugin, this::sendTouched);
+            // A delay of 1, never 0: a task asking for 0 from inside a task runs again in the same
+            // tick, and a block still mid-push would loop there forever (the server froze so).
+            Bukkit.getScheduler().runTaskLater(plugin, this::sendTouched, 1);
         }
     }
 
@@ -359,23 +365,46 @@ final class LocalWatcher implements Listener {
         checkScheduled = false;
         List<Map.Entry<Block, String>> list = new ArrayList<>(touched.entrySet());
         touched.clear();
+        // At most so many a tick, the rest next tick: a huge batch must not stall the server.
+        boolean more = false;
+        if (list.size() > PER_TICK) {
+            long t = System.currentTimeMillis();
+            if (t - bigWarned > 60_000) {
+                bigWarned = t;
+                Block f = list.getFirst().getKey();
+                plugin.getLogger().warning(list.size() + " touched blocks waiting to be shared (first at "
+                        + f.getX() + " " + f.getY() + " " + f.getZ() + "); sending " + PER_TICK + " a tick");
+            }
+            for (Map.Entry<Block, String> e : list.subList(PER_TICK, list.size())) touched.putIfAbsent(e.getKey(), e.getValue());
+            list = list.subList(0, PER_TICK);
+            more = true;
+        }
         Map<Block, UUID> actors = new HashMap<>(actor);
         Map<Block, Boolean> places = new HashMap<>(placed);
         Map<Block, List<UUID>> dropped = new HashMap<>(drops);
-        actor.clear();
-        placed.clear();
-        drops.clear();
+        if (more) {
+            for (Map.Entry<Block, String> e : list) { actor.remove(e.getKey()); placed.remove(e.getKey()); drops.remove(e.getKey()); }
+        } else {
+            actor.clear();
+            placed.clear();
+            drops.clear();
+        }
         boolean moving = false;
         for (Map.Entry<Block, String> e : list) {
             Block b = e.getKey();
             String now = b.getBlockData().getAsString();
             if (now.equals(e.getValue())) continue;
             if (b.getType() == org.bukkit.Material.MOVING_PISTON) {
-                // Mid-push: look again next tick, when the block has landed.
-                touched.putIfAbsent(b, e.getValue());
-                moving = true;
+                // Mid-push: look again next tick, when the block has landed. A push takes 2 ticks;
+                // one that never lands (a broken piston block) is let go after 40.
+                int tries = movingTries.merge(b, 1, Integer::sum);
+                if (tries <= 40) {
+                    touched.putIfAbsent(b, e.getValue());
+                    moving = true;
+                } else movingTries.remove(b);
                 continue;
             }
+            movingTries.remove(b);
             UUID who = actors.get(b);
             boolean wasPlaced = places.containsKey(b);
             List<UUID> broke = dropped.getOrDefault(b, List.of());
@@ -401,9 +430,9 @@ final class LocalWatcher implements Listener {
             plugin.link().send(Envelope.newBuilder().setChange(c).build(), false);
             plugin.checker().changed(b);
         }
-        if (moving && !checkScheduled) {
+        if ((moving || more) && !checkScheduled) {
             checkScheduled = true;
-            Bukkit.getScheduler().runTask(plugin, this::sendTouched);
+            Bukkit.getScheduler().runTaskLater(plugin, this::sendTouched, 1);
         }
     }
 }
