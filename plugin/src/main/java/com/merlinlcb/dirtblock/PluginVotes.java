@@ -45,6 +45,7 @@ final class PluginVotes implements Listener {
     private int nextId = 1;
     private boolean loaded;
     /** Votes still open, as "<short id> <what it is>", refreshed from the sync service every few seconds. */
+    private static final int OPEN_ID = Integer.MAX_VALUE;
     private volatile java.util.List<String> openVotes = java.util.List.of();
 
     PluginVotes(DirtblockPlugin plugin) {
@@ -77,7 +78,8 @@ final class PluginVotes implements Listener {
     /** Ask the sync service which votes are open, for tab completion (the answer comes as a notice). */
     void askOpen() {
         if (plugin.link().connected()) {
-            plugin.link().send(Envelope.newBuilder().setRequest(PluginRequest.newBuilder().setKind("open")).build(), true);
+            // Its own request id: a sync service too old to know "open" answers that id, not every op.
+            plugin.link().send(Envelope.newBuilder().setRequest(PluginRequest.newBuilder().setKind("open").setRequestId(OPEN_ID)).build(), true);
         }
     }
 
@@ -93,6 +95,7 @@ final class PluginVotes implements Listener {
         }
         if (n.getRequestId() == 0 && !n.getLinesList().isEmpty()) askOpen(); // a new proposal or vote: refresh soon
         for (com.merlinlcb.dirtblock.proto.ClashProposal p : n.getRestoreList()) plugin.clashes().approved(p);
+        if (n.getRequestId() == OPEN_ID) return; // an old sync service that does not know "open"
         CommandSender to = n.getRequestId() == 0 ? null : askers.remove(n.getRequestId());
         for (String line : n.getLinesList()) {
             Component c = Component.text("[Dirtblock] " + line, NamedTextColor.GOLD);
