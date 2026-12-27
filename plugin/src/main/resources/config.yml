@@ -16,6 +16,13 @@ check-after-change-ms: 3000
 # /dirtblock nightly starts it at once.
 nightly-check-at: "04:00"
 nightly-checks-per-second: 4
+# Each home's own nightly backup (other homes' copies are not a backup: a griefed area is copied
+# everywhere). At backup-at the worlds and Dirtblock's files are zipped into backup-dir (beside the
+# worlds unless an absolute path), keeping the newest backup-keep. /dirtblock backup makes one now.
+backup-enabled: true
+backup-at: "04:30"
+backup-keep: 7
+backup-dir: backups
 # Block properties left out of the comparison, because every home changes them by itself.
 check-ignore-properties: [age, power, powered, lit, distance, moisture, stage, triggered, honey_level,
   hatch, bloom, sculk_sensor_phase, shrieking, can_summon, cracked, tip, thickness, berries, signal_fire]

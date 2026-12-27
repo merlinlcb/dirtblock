@@ -36,6 +36,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private Clashes clashes;
     private ChunkChecker checker;
     private PluginVotes votes;
+    private Backups backups;
+    private Rollback rollback;
     private Maintenance maintenance;
     private Protect protect;
     private SharedContainers containers;
@@ -52,6 +54,10 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     SyncLink link() { return link; }
     RemotePlayers remote() { return remote; }
     Maintenance maintenance() { return maintenance; }
+    Backups backups() {
+        return backups;
+    }
+
     Clashes clashes() {
         return clashes;
     }
@@ -122,6 +128,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         getServer().getPluginManager().registerEvents(mobs, this);
         getServer().getPluginManager().registerEvents(combat, this);
         getServer().getPluginManager().registerEvents(machines, this);
+        backups = new Backups(this);
+        rollback = new Rollback(this);
         votes = new PluginVotes(this);
         getServer().getPluginManager().registerEvents(votes, this);
         getServer().getPluginManager().registerEvents(this, this);
@@ -172,6 +180,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     }
 
     private void tick() {
+        backups.tick();
+        rollback.tick();
         boolean connected = link.connected();
         if (wasConnected && !connected) {
             remote.clear();
@@ -287,6 +297,44 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 sender.sendMessage(machines.status());
                 protect.status().forEach(sender::sendMessage);
                 sender.sendMessage(checker.nightlyStatus());
+                sender.sendMessage(backups.status());
+            }
+            case "backup" -> sender.sendMessage(backups.start());
+            case "rollback" -> {
+                // rollback <backup|latest> <radius> (a player: around where they stand) | ... <radius> <x> <z> [world]
+                if (args.length < 3) {
+                    List<String> names = rollback.backups().stream().map(p -> p.getFileName().toString()).toList();
+                    sender.sendMessage("Usage: /dirtblock rollback <backup|latest> <radius> [x z [world]]. Backups: "
+                            + (names.isEmpty() ? "none" : String.join(", ", names)));
+                    return true;
+                }
+                int radius, x, z;
+                World w;
+                try {
+                    radius = Integer.parseInt(args[2]);
+                    if (args.length >= 5) {
+                        x = Integer.parseInt(args[3]);
+                        z = Integer.parseInt(args[4]);
+                        w = args.length > 5 ? Ids.world(args[5]) : (sender instanceof Player p ? p.getWorld() : Bukkit.getWorlds().getFirst());
+                    } else if (sender instanceof Player p) {
+                        x = p.getLocation().getBlockX();
+                        z = p.getLocation().getBlockZ();
+                        w = p.getWorld();
+                    } else {
+                        return false;
+                    }
+                } catch (NumberFormatException e) {
+                    return false;
+                }
+                if (w == null) {
+                    sender.sendMessage("No such world.");
+                    return true;
+                }
+                if (radius < 0 || radius > 64) {
+                    sender.sendMessage("The radius must be 0 to 64 blocks.");
+                    return true;
+                }
+                sender.sendMessage(rollback.start(sender, args[1], w, x, z, radius));
             }
             // Test helpers: act as if a player had placed a block or chatted.
             case "setblock" -> {

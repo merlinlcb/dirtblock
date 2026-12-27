@@ -65,6 +65,25 @@ every chunk changed that day, even ones nobody is near. A home that was off at c
 the check when it next starts, once per night. `/dirtblock nightly` runs it at once; `/dirtblock
 status` shows how many chunks are noted and when it last ran.
 
+**Backups.** Every home is a full copy, but a griefed area is copied to every home too, so the
+other homes are not a backup. Each home makes its own: every night at `backup-at` (04:30 by
+default, after the nightly check) Dirtblock saves the worlds, pauses saving, zips the world
+folders and `plugins/Dirtblock` into `backup-dir` (`backups/` beside the worlds) off the main
+thread, and resumes saving. The newest `backup-keep` (7) zips are kept; a home that was off at
+backup time makes one when it next starts. `/dirtblock backup` makes one now, and `/dirtblock
+status` shows the last result. To restore a home whose disk was lost, stop the server and unzip
+a backup into the server folder: the sync service then sends it every change made since the
+backup (griefing included, since that is shared like any change), and the chunk checks mend the
+rest.
+
+To undo griefing, use `/dirtblock rollback <backup> <radius> [x z [world]]` instead (a player
+leaves out x z to use where they stand; `<backup>` is `latest`, a file name, or part of one such
+as a date). It reads that square, up to 64 blocks out and the full height, from the backup's
+region files and puts back every block that differs, as new changes made here, so every home
+gets them. Blocks only: chest contents and sign text are not put back. Natural changes since the
+backup (grass gone to dirt under a block, crops grown) are put back too. `/dirtblock rollback`
+alone lists the backups. The sync service's data folder (its key, which is the home's address, and the change log)
+is not in the zip: copy its `data_dir` somewhere safe once, and again after joining.
 
 **Player counts.** The server list counts and names the players at every home. The tab list's
 footer shows who is playing at the other homes.
@@ -361,6 +380,8 @@ Players registered to the area's home are let through as usual, even while their
 - Clash numbers are per home, and a clash may be logged more than once at one home when the other
   side changed the block several times.
 - The change log grows forever (no snapshots or trimming yet).
+- A rollback puts back blocks only (not chest contents, sign text or mobs), and skips chunks
+  saved in the rare over-size `.mcc` files.
 - Sign text and other block contents that are not items. Fluids still flow at every home, and
   redstone wiring, repeaters, observers and doors compute at every home (pistons and dispensers
   run only at the chunk's runner).
