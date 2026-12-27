@@ -10,6 +10,14 @@ Items on the ground are shared too: a dropped item appears at every home, and wh
 first takes it. Two players grabbing the same item at the same moment can both keep it; that rare
 duplicate is the price of no waiting.
 
+**Catching up.** Each sync service keeps every change in a log (`changes.log` in its
+`data_dir`). A home that was away, whether its server, its sync service or its whole link was
+down, is sent what it missed when it comes back. The game server records which changes it already
+holds in `plugins/Dirtblock/applied.properties`, saved with the world. Changes it could not send
+before stopping wait in `plugins/Dirtblock/unsent.bin` and go out on the next start. Old chat is
+not shown again in a catch-up. Clashes (both sides changed the same block while apart) are not
+settled yet: whichever change arrives last is what stays.
+
 ## Parts
 
 - `sync/`: the sync service (Rust, iroh). It connects to other homes by public key, with a relay
@@ -50,7 +58,9 @@ cd plugin && ./gradlew build              # plugin/build/libs/dirtblock-0.1.0.ja
 
 ## Not in stage 1
 
-- Catching up: a change made while two homes are apart is not sent later. Keep them linked.
+- Clash rules: after a split, the later change should win and long splits (1 week or more) go
+  to a host vote. Today the last change to arrive wins.
+- The change log grows forever (no snapshots or trimming yet).
 - Block contents (signs, chests), items in containers, mobs, redstone and fluids that flow on their own.
 - Shared items don't merge into stacks on the ground.
 - Remote players are not in the tab list, and they can't be hit.

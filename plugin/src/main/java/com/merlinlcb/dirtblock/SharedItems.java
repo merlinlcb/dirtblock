@@ -23,7 +23,13 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.util.Vector;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -47,6 +53,35 @@ final class SharedItems implements Listener {
             return size() > GONE_LIMIT;
         }
     };
+
+    private Path goneFile;
+
+    /** The taken list survives restarts: a saved copy can sit in an unloaded chunk for days. */
+    void loadGone(Path file) {
+        goneFile = file;
+        if (!Files.exists(file)) return;
+        try {
+            for (String line : Files.readAllLines(file)) {
+                if (!line.isBlank()) gone.put(UUID.fromString(line.trim()), true);
+            }
+        } catch (IOException | IllegalArgumentException e) {
+            plugin.getLogger().warning("Could not read " + file + ": " + e);
+        }
+    }
+
+    void saveGone() {
+        if (goneFile == null) return;
+        List<String> lines = new ArrayList<>(gone.size());
+        for (UUID id : gone.keySet()) lines.add(id.toString());
+        try {
+            Path tmp = goneFile.resolveSibling(goneFile.getFileName() + ".tmp");
+            Files.createDirectories(goneFile.getParent());
+            Files.write(tmp, lines);
+            Files.move(tmp, goneFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException e) {
+            plugin.getLogger().warning("Could not save " + goneFile + ": " + e);
+        }
+    }
 
     SharedItems(DirtblockPlugin plugin) {
         this.plugin = plugin;

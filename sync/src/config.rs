@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     /// Short human name for this home, e.g. "idaho". Must be unique in the group.
     pub home_id: String,
-    /// Where the secret key and (later) the change log live.
+    /// Where the secret key and the change log live.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
     /// Local port the Paper plugin connects to (127.0.0.1 only).

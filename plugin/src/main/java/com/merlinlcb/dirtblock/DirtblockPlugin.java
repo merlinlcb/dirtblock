@@ -11,17 +11,23 @@ import org.bukkit.block.data.BlockData;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.world.WorldSaveEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.util.UUID;
 
-public final class DirtblockPlugin extends JavaPlugin {
+public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private static final int MAX_FRAMES_PER_TICK = 5000;
+    /** Chat older than this is not shown when it arrives in a catch-up. */
+    private static final long OLD_CHAT_MS = 2 * 60_000;
 
     private SyncLink link;
     private RemotePlayers remote;
     private LocalWatcher watcher;
     private SharedItems items;
+    private Applied applied;
     private volatile boolean reconnected;
     private boolean wasConnected;
     boolean debug;
@@ -45,10 +51,15 @@ public final class DirtblockPlugin extends JavaPlugin {
         remote = new RemotePlayers();
         remote.sweep();
         watcher = new LocalWatcher(this);
-        link = new SyncLink(getConfig().getInt("sync-port", 25580), getLogger(), () -> reconnected = true);
+        applied = new Applied(getDataFolder().toPath().resolve("applied.properties"), getLogger());
+        link = new SyncLink(getConfig().getInt("sync-port", 25580), getLogger(),
+                () -> Envelope.newBuilder().setHave(applied.have()).build(),
+                () -> reconnected = true, getDataFolder().toPath().resolve("unsent.bin"));
         items = new SharedItems(this);
+        items.loadGone(getDataFolder().toPath().resolve("items-gone.txt"));
         getServer().getPluginManager().registerEvents(watcher, this);
         getServer().getPluginManager().registerEvents(items, this);
+        getServer().getPluginManager().registerEvents(this, this);
         Bukkit.getScheduler().runTaskTimer(this, this::tick, 1L, 1L);
         link.start();
     }
@@ -63,6 +74,18 @@ public final class DirtblockPlugin extends JavaPlugin {
             link.stop();
         }
         if (remote != null) remote.clear();
+        saveState();
+    }
+
+    /** What the world holds from other homes is saved alongside the world itself. */
+    @EventHandler
+    public void onWorldSave(WorldSaveEvent e) {
+        if (e.getWorld().equals(Bukkit.getWorlds().getFirst())) saveState();
+    }
+
+    private void saveState() {
+        if (applied != null) applied.save();
+        if (items != null) items.saveGone();
     }
 
     private void tick() {
@@ -98,10 +121,13 @@ public final class DirtblockPlugin extends JavaPlugin {
     }
 
     private void receiveChange(Change c) {
+        // A catch-up can repeat changes that also came live; apply each once.
+        if (!applied.mark(c.getStamp().getHomeId(), c.getHomeSeq())) return;
         switch (c.getBodyCase()) {
             case BLOCK -> applyBlock(c.getBlock());
             case ITEM -> items.receive(c.getItem());
             case CHAT -> {
+                if (System.currentTimeMillis() - c.getStamp().getTimeMs() > OLD_CHAT_MS) return;
                 String name = c.getChat().getPlayerName();
                 String text = c.getChat().getText();
                 getServer().sendMessage(Component.text(name.isEmpty() ? text : "<" + name + "> " + text));

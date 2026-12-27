@@ -56,7 +56,6 @@ impl Hlc {
 }
 
 /// Total order used to settle clashes: time, then counter, then home id.
-#[allow(dead_code)] // Used by the clash rules in stage 2.
 pub fn cmp(a: &Stamp, b: &Stamp) -> std::cmp::Ordering {
     (a.time_ms, a.counter, &a.home_id).cmp(&(b.time_ms, b.counter, &b.home_id))
 }

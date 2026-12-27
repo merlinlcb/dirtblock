@@ -1,14 +1,19 @@
 //! The hub joins the game link and the peer links.
 //!
-//! Reliable frames (changes) are stamped, de-duplicated and passed along to every peer except the
-//! one they came from. Live frames go to direct peers only. Stage 1 keeps the dedupe set in memory;
-//! stage 2 replaces it with the persistent log and `Have` catch-up.
+//! Reliable frames (changes) are stamped, saved to the change log, and passed along to every peer
+//! except the one they came from. Live frames go to direct peers only and are never saved.
+//!
+//! Catch-up: whoever connects (a peer, or the game server) first says what it has with `Have`.
+//! Until then it is sent no changes; the answer is everything it lacks from the log, oldest
+//! first, and after that it gets new changes as they come. Saving and sending happen under one
+//! lock, so a change is either in the catch-up or arrives after it, never lost between.
 
 use crate::frame;
 use crate::hlc::{self, Hlc};
+use crate::store::Store;
 use crate::pb::{self, envelope::Body, Envelope};
 use iroh::EndpointId;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
 
@@ -22,7 +27,10 @@ pub enum Lane {
 
 #[derive(Clone)]
 pub struct Outbound {
+    /// The peer it came from, which does not get it back.
     pub from: Option<EndpointId>,
+    /// Only for this peer: its catch-up. Everything else goes to all.
+    pub to: Option<EndpointId>,
     pub lane: Lane,
     pub bytes: Arc<Vec<u8>>,
 }
@@ -30,12 +38,12 @@ pub struct Outbound {
 struct State {
     hlc: Hlc,
     next_seq: u64,
-    seen: HashSet<(String, u64)>,
+    store: Store,
     /// Online players by id: (presence frame, true if they are at this home).
     presence: HashMap<Vec<u8>, (pb::PlayerPresence, bool)>,
     game: Option<mpsc::UnboundedSender<Arc<Vec<u8>>>>,
-    /// Changes that arrived while the game server was not connected.
-    pending_for_game: Vec<Arc<Vec<u8>>>,
+    /// The game server has said what it has and been caught up; send it changes as they come.
+    game_ready: bool,
 }
 
 #[derive(Clone)]
@@ -50,16 +58,21 @@ pub fn is_live(env: &Envelope) -> bool {
 }
 
 impl Hub {
-    pub fn new(home_id: String) -> Self {
+    pub fn new(home_id: String, store: Store) -> Self {
         let (to_peers, _) = broadcast::channel(4096);
+        let mut hlc = Hlc::new(home_id.clone());
+        if let Some(latest) = store.latest() {
+            hlc.observe(latest); // never stamp behind what is already in the log
+        }
+        let next_seq = store.max_seq(&home_id) + 1;
         Self {
             state: Arc::new(Mutex::new(State {
-                hlc: Hlc::new(home_id.clone()),
-                next_seq: 1,
-                seen: HashSet::new(),
+                hlc,
+                next_seq,
+                store,
                 presence: HashMap::new(),
                 game: None,
-                pending_for_game: Vec::new(),
+                game_ready: false,
             })),
             home_id,
             to_peers,
@@ -75,28 +88,42 @@ impl Hub {
     }
 
     fn send_peers(&self, from: Option<EndpointId>, lane: Lane, env: &Envelope) {
-        let _ = self.to_peers.send(Outbound { from, lane, bytes: Arc::new(frame::encode(env)) });
+        let _ = self.to_peers.send(Outbound { from, to: None, lane, bytes: Arc::new(frame::encode(env)) });
     }
 
-    fn send_game(st: &mut State, env: &Envelope, keep_if_offline: bool) {
-        let bytes = Arc::new(frame::encode(env));
-        match &st.game {
-            Some(tx) if tx.send(bytes.clone()).is_ok() => {}
-            _ => {
+    /// Send to the game server. Changes wait until it has been caught up: the log holds them.
+    fn send_game(st: &mut State, env: &Envelope) {
+        if matches!(env.body, Some(Body::Change(_))) && !st.game_ready {
+            return;
+        }
+        if let Some(tx) = &st.game {
+            if tx.send(Arc::new(frame::encode(env))).is_err() {
                 st.game = None;
-                if keep_if_offline {
-                    st.pending_for_game.push(bytes);
-                }
+                st.game_ready = false;
             }
         }
     }
 
-    /// The game server connected: hand it everything it missed and who is online elsewhere.
+    /// Every change the holder of `have` lacks, as one run of frames.
+    fn catch_up(st: &mut State, have: &HashMap<String, u64>, skip_home: Option<&str>) -> (usize, Vec<u8>) {
+        let changes = match st.store.missing(have, skip_home) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("reading the change log failed: {e:#}");
+                return (0, Vec::new());
+            }
+        };
+        let mut bytes = Vec::new();
+        for c in &changes {
+            bytes.extend(frame::encode(&Envelope { body: Some(Body::Change(c.clone())) }));
+        }
+        (changes.len(), bytes)
+    }
+
+    /// The game server connected: tell it who is online elsewhere. Changes follow its `Have`.
     pub fn attach_game(&self, tx: mpsc::UnboundedSender<Arc<Vec<u8>>>) {
         let mut st = self.state.lock().unwrap();
-        for bytes in st.pending_for_game.drain(..) {
-            let _ = tx.send(bytes);
-        }
+        st.game_ready = false;
         // Local players reconnect on their own; drop them so a crashed server does not leave ghosts.
         st.presence.retain(|_, (_, local)| !*local);
         for (p, _) in st.presence.values() {
@@ -110,6 +137,7 @@ impl Hub {
         let gone: Vec<pb::PlayerPresence> = {
             let mut st = self.state.lock().unwrap();
             st.game = None;
+            st.game_ready = false;
             let ids: Vec<_> = st.presence.iter().filter(|(_, (_, l))| *l).map(|(k, _)| k.clone()).collect();
             ids.into_iter().filter_map(|k| st.presence.remove(&k)).map(|(p, _)| p).collect()
         };
@@ -129,8 +157,24 @@ impl Hub {
                     c.stamp = Some(st.hlc.now());
                     c.home_seq = st.next_seq;
                     st.next_seq += 1;
-                    let key = (self.home_id.clone(), c.home_seq);
-                    st.seen.insert(key);
+                    if let Err(e) = st.store.append(c) {
+                        tracing::error!("saving a change failed: {e:#}");
+                    }
+                    // Under the lock, so a peer's catch-up and this broadcast cannot cross.
+                    self.send_peers(None, lane, &env);
+                    return;
+                }
+                Some(Body::Have(h)) => {
+                    // The game server's own changes come from it, so it never needs them back.
+                    let (n, bytes) = Self::catch_up(&mut st, &h.seen, Some(&self.home_id));
+                    tracing::info!(changes = n, "catching up the game server");
+                    if let Some(tx) = &st.game {
+                        if !bytes.is_empty() {
+                            let _ = tx.send(Arc::new(bytes));
+                        }
+                        st.game_ready = true;
+                    }
+                    return;
                 }
                 Some(Body::Presence(p)) => {
                     p.home_id = self.home_id.clone();
@@ -140,7 +184,7 @@ impl Hub {
                         st.presence.remove(&p.player_id);
                     }
                 }
-                Some(Body::Hello(_)) | Some(Body::Goodbye(_)) | Some(Body::Have(_)) | None => return,
+                Some(Body::Hello(_)) | Some(Body::Goodbye(_)) | None => return,
                 _ => {}
             }
         }
@@ -153,17 +197,24 @@ impl Hub {
         match &env.body {
             Some(Body::Change(c)) => {
                 let Some(stamp) = &c.stamp else { return };
-                let key = (stamp.home_id.clone(), c.home_seq);
-                if stamp.home_id == self.home_id || !st.seen.insert(key) {
+                if stamp.home_id == self.home_id || st.store.has(&stamp.home_id, c.home_seq) {
                     return; // our own change coming back, or a repeat
                 }
                 let skew = st.hlc.observe(stamp);
                 if skew > hlc::SKEW_WARN_MS {
                     tracing::warn!(home = %stamp.home_id, skew_ms = skew, "a home's clock is ahead of ours");
                 }
-                Self::send_game(&mut st, &env, true);
-                drop(st);
+                if let Err(e) = st.store.append(c) {
+                    tracing::error!("saving a change failed: {e:#}");
+                }
+                Self::send_game(&mut st, &env);
                 self.send_peers(Some(peer), Lane::Reliable, &env);
+            }
+            Some(Body::Have(h)) => {
+                let (n, bytes) = Self::catch_up(&mut st, &h.seen, None);
+                tracing::info!(home = %peer_home, changes = n, "catching up a home");
+                // Sent even when empty: it tells the link the peer is caught up.
+                let _ = self.to_peers.send(Outbound { from: None, to: Some(peer), lane: Lane::Reliable, bytes: Arc::new(bytes) });
             }
             Some(Body::Presence(p)) => {
                 if p.online {
@@ -171,15 +222,20 @@ impl Hub {
                 } else {
                     st.presence.remove(&p.player_id);
                 }
-                Self::send_game(&mut st, &env, false);
+                Self::send_game(&mut st, &env);
             }
-            Some(Body::Pose(_)) | Some(Body::Action(_)) => Self::send_game(&mut st, &env, false),
+            Some(Body::Pose(_)) | Some(Body::Action(_)) => Self::send_game(&mut st, &env),
             Some(Body::Goodbye(_)) => {
                 drop(st);
                 self.peer_gone(peer_home);
             }
             _ => {}
         }
+    }
+
+    /// What this home holds, to send a peer right after Hello.
+    pub fn have(&self) -> pb::Have {
+        pb::Have { seen: self.state.lock().unwrap().store.have() }
     }
 
     /// Frames to send a peer right after it connects: who is playing here now.
@@ -197,7 +253,7 @@ impl Hub {
         let mut st = self.state.lock().unwrap();
         st.presence.retain(|_, (p, local)| *local || p.home_id != peer_home);
         let env = Envelope { body: Some(Body::Goodbye(pb::Goodbye { home_id: peer_home.to_string() })) };
-        Self::send_game(&mut st, &env, false);
+        Self::send_game(&mut st, &env);
     }
 
     pub fn say_goodbye(&self) {

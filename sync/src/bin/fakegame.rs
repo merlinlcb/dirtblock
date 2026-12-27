@@ -25,6 +25,8 @@ async fn main() -> anyhow::Result<()> {
         out.extend(b);
         out
     };
+    // Holds nothing, so the sync service replays every change it has from other homes.
+    s.write_all(&send(Envelope { body: Some(Body::Have(pb::Have::default())) })).await?;
     tokio::time::sleep(Duration::from_millis(300)).await;
     if let Some(text) = say.filter(|t| !t.is_empty() && t != "-") {
         let pid = vec![1u8; 16];

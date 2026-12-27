@@ -1,8 +1,12 @@
 //! Links between homes over iroh.
 //!
 //! Each side of a connection opens two one-way streams: lane 0 for reliable frames (it starts
-//! with a Hello), lane 1 for live frames. Only keys on the host list may connect. To avoid two
-//! connections per pair, the home with the smaller key dials and the other waits.
+//! with a Hello), lane 1 for live frames. Only keys on the host list may connect.
+//!
+//! One link per pair: the newest connection to a peer replaces any older one. The home with the
+//! smaller key dials at once; the other dials only after a few seconds without a link. That
+//! covers a home that restarted while its peer still holds the dead old link (which would
+//! otherwise take until the idle timeout to notice), without both sides racing to dial.
 
 use crate::config::Config;
 use crate::frame;
@@ -40,8 +44,13 @@ struct Net {
     endpoint: Endpoint,
     hub: Hub,
     allowed: Arc<HashSet<EndpointId>>,
-    connected: Arc<Mutex<HashSet<EndpointId>>>,
+    /// The current link to each peer, by a per-process connection number.
+    links: Arc<Mutex<HashMap<EndpointId, (u64, Connection)>>>,
+    next_link: Arc<std::sync::atomic::AtomicU64>,
 }
+
+/// How long the larger-key home waits without a link before dialing itself.
+const SECOND_DIALER_WAIT: Duration = Duration::from_secs(3);
 
 pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
     let mut allowed = HashSet::new();
@@ -57,15 +66,15 @@ pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
         endpoint: endpoint.clone(),
         hub,
         allowed: Arc::new(allowed),
-        connected: Arc::new(Mutex::new(HashSet::new())),
+        links: Arc::new(Mutex::new(HashMap::new())),
+        next_link: Arc::new(std::sync::atomic::AtomicU64::new(1)),
     };
 
     let me = endpoint.id();
     for peer in net.allowed.iter().copied() {
-        if me.as_bytes() < peer.as_bytes() {
-            let addrs = direct.get(&peer).cloned().unwrap_or_default();
-            tokio::spawn(dial_loop(net.clone(), peer, addrs));
-        }
+        let first = me.as_bytes() < peer.as_bytes();
+        let addrs = direct.get(&peer).cloned().unwrap_or_default();
+        tokio::spawn(dial_loop(net.clone(), peer, addrs, first));
     }
 
     while let Some(incoming) = endpoint.accept().await {
@@ -92,10 +101,15 @@ pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
     Ok(())
 }
 
-async fn dial_loop(net: Net, peer: EndpointId, addrs: Vec<SocketAddr>) {
+async fn dial_loop(net: Net, peer: EndpointId, addrs: Vec<SocketAddr>, first: bool) {
     let mut backoff = Duration::from_secs(1);
+    let mut unlinked_since = tokio::time::Instant::now();
     loop {
-        if !net.connected.lock().unwrap().contains(&peer) {
+        let linked = net.links.lock().unwrap().contains_key(&peer);
+        if linked {
+            unlinked_since = tokio::time::Instant::now();
+        }
+        if !linked && (first || unlinked_since.elapsed() >= SECOND_DIALER_WAIT) {
             let addr = EndpointAddr::from_parts(peer, addrs.iter().copied().map(TransportAddr::Ip));
             match net.endpoint.connect(addr, ALPN).await {
                 Ok(conn) => {
@@ -103,6 +117,8 @@ async fn dial_loop(net: Net, peer: EndpointId, addrs: Vec<SocketAddr>) {
                     if let Err(e) = serve(net.clone(), conn).await {
                         tracing::info!(%peer, "link ended: {e:#}");
                     }
+                    // Give the first dialer its head start again before redialing ourselves.
+                    unlinked_since = tokio::time::Instant::now();
                 }
                 Err(e) => {
                     tracing::debug!(%peer, "connect failed: {e:#}");
@@ -114,16 +130,23 @@ async fn dial_loop(net: Net, peer: EndpointId, addrs: Vec<SocketAddr>) {
     }
 }
 
-/// Run one connection until it closes.
+/// Run one connection until it closes, replacing any older link to the same peer.
 async fn serve(net: Net, conn: Connection) -> Result<()> {
     let peer = conn.remote_id();
-    net.connected.lock().unwrap().insert(peer);
-    let result = serve_inner(&net, &conn, peer).await;
-    net.connected.lock().unwrap().remove(&peer);
+    let n = net.next_link.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some((_, old)) = net.links.lock().unwrap().insert(peer, (n, conn.clone())) {
+        tracing::info!(%peer, "a newer link replaces the old one");
+        old.close(2u32.into(), b"replaced by a newer link");
+    }
+    let result = serve_inner(&net, &conn, peer, n).await;
+    let mut links = net.links.lock().unwrap();
+    if links.get(&peer).is_some_and(|(cur, _)| *cur == n) {
+        links.remove(&peer);
+    }
     result
 }
 
-async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId) -> Result<()> {
+async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> Result<()> {
     // Our two outgoing lanes. Subscribe before the greeting so nothing slips between.
     let mut rx = net.hub.subscribe();
     let mut reliable = conn.open_uni().await?;
@@ -134,23 +157,30 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId) -> Result<(
         body: Some(Body::Hello(Hello { home_id: net.hub.home_id().to_string(), protocol: PROTOCOL })),
     };
     reliable.write_all(&frame::encode(&hello)).await?;
+    let have = Envelope { body: Some(Body::Have(net.hub.have())) };
+    reliable.write_all(&frame::encode(&have)).await?;
     for bytes in net.hub.greeting() {
         live.write_all(&bytes).await?;
     }
 
     let writer = async move {
+        // Changes wait for the peer's catch-up; anything before it is in the catch-up too.
+        let mut caught_up = false;
         loop {
             let out: Outbound = match rx.recv().await {
                 Ok(o) => o,
                 Err(RecvError::Lagged(n)) => {
-                    // Stage 2's catch-up repairs this; for now make it loud.
-                    tracing::warn!(%peer, dropped = n, "fell behind sending to a peer");
-                    continue;
+                    // Frames were lost. Reconnecting runs catch-up again, which repairs it.
+                    anyhow::bail!("fell {n} frames behind sending to this peer; reconnecting");
                 }
                 Err(RecvError::Closed) => break,
             };
-            if out.from == Some(peer) {
-                continue;
+            match out.to {
+                Some(to) if to != peer => continue,
+                Some(_) => caught_up = true,
+                None if out.from == Some(peer) => continue,
+                None if out.lane == Lane::Reliable && !caught_up => continue,
+                None => {}
             }
             let stream = match out.lane {
                 Lane::Reliable => &mut reliable,
@@ -191,8 +221,12 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId) -> Result<(
         r = reader(b) => r,
         e = conn.closed() => Err(anyhow::anyhow!("closed: {e}")),
     };
-    if let Some(home) = peer_home.lock().unwrap().clone() {
-        net.hub.peer_gone(&home);
+    // A replaced link says nothing about the home: its new link is up.
+    let current = net.links.lock().unwrap().get(&peer).is_some_and(|(cur, _)| *cur == n);
+    if current {
+        if let Some(home) = peer_home.lock().unwrap().clone() {
+            net.hub.peer_gone(&home);
+        }
     }
     result
 }

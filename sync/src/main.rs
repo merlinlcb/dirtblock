@@ -2,7 +2,8 @@
 //!
 //! - The game server connects to it over a local TCP socket (`local_port`).
 //! - It connects to the other homes over iroh, by public key.
-//! - Changes are stamped here, de-duplicated, and passed along to every other home.
+//! - Changes are stamped here, saved to a log, and passed along to every other home.
+//! - A home or game server that was away is sent what it missed from the log (`Have`).
 //! - Live frames (poses, actions, presence) go to direct peers only and are never saved.
 
 mod config;
@@ -11,6 +12,7 @@ mod hlc;
 mod hub;
 mod local;
 mod peers;
+mod store;
 
 #[allow(dead_code)]
 pub mod pb {
@@ -52,7 +54,8 @@ async fn main() -> Result<()> {
 
 async fn run(cfg: config::Config) -> Result<()> {
     let key = config::load_or_create_key(&cfg.data_dir)?;
-    let hub = hub::Hub::new(cfg.home_id.clone());
+    let store = store::Store::open(&cfg.data_dir)?;
+    let hub = hub::Hub::new(cfg.home_id.clone(), store);
     let endpoint = peers::bind(key, &cfg).await?;
     tracing::info!(home = %cfg.home_id, id = %endpoint.id(), port = cfg.local_port, "sync service up");
 
