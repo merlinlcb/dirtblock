@@ -36,6 +36,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private Clashes clashes;
     private ChunkChecker checker;
     private PluginVotes votes;
+    private Maintenance maintenance;
+    private Protect protect;
     private SharedContainers containers;
     private PlayerSaves saves;
     private Dupes dupes;
@@ -49,6 +51,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
 
     SyncLink link() { return link; }
     RemotePlayers remote() { return remote; }
+    Maintenance maintenance() { return maintenance; }
+    Protect protect() { return protect; }
     Hlc hlc() { return hlc; }
     BlockStamps stamps() { return stamps; }
     SharedItems items() { return items; }
@@ -93,6 +97,11 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         items = new SharedItems(this);
         items.loadGone(getDataFolder().toPath().resolve("items-gone.txt"));
         world = new SharedWorld(this, getDataFolder().toPath().resolve("clock.properties"));
+        // First, so its LOWEST handlers cancel before anyone else sees the event.
+        maintenance = new Maintenance(this);
+        getServer().getPluginManager().registerEvents(maintenance, this);
+        protect = new Protect(this);
+        getServer().getPluginManager().registerEvents(protect, this);
         getServer().getPluginManager().registerEvents(remote, this);
         getServer().getPluginManager().registerEvents(world, this);
         getServer().getPluginManager().registerEvents(stamps, this);
@@ -212,6 +221,9 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             case CHECK -> checker.receive(env.getCheck());
             case SECTIONS -> checker.receive(env.getSections());
             case NOTICE -> votes.receive(env.getNotice());
+            case AREAS -> protect.receive(env.getAreas());
+            case HOMES -> protect.receive(env.getHomes());
+            case MAINTENANCE -> maintenance.set(env.getMaintenance().getOn(), env.getMaintenance().getReason());
             default -> {}
         }
     }
@@ -253,11 +265,13 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (command.getName().equalsIgnoreCase("reregister")) return votes.reregister(sender, args);
         String sub = args.length == 0 ? "status" : args[0].toLowerCase();
         switch (sub) {
             case "status" -> {
                 sender.sendMessage("Dirtblock: sync " + (link.connected() ? "connected" : "NOT connected")
-                        + ", " + remote.count() + " remote player(s)");
+                        + ", " + remote.count() + " remote player(s)"
+                        + (maintenance.on() ? ", MAINTENANCE (frozen: no contact)" : ""));
                 remote.list().values().forEach(s -> sender.sendMessage("  " + s));
                 containers.status().forEach(sender::sendMessage);
                 sender.sendMessage("Changes: " + link.unsaved() + " waiting for the sync service, " + replayed + " of our own made again after a crash");
@@ -266,6 +280,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 mobs.status().forEach(sender::sendMessage);
                 sender.sendMessage(combat.status());
                 sender.sendMessage(machines.status());
+                protect.status().forEach(sender::sendMessage);
             }
             // Test helpers: act as if a player had placed a block or chatted.
             case "setblock" -> {
@@ -416,7 +431,16 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 sender.sendMessage("HASH " + Long.toHexString(crc.getValue()) + " solid=" + solid);
             }
             case "hit" -> sender.sendMessage(combat.testHit(java.util.UUID.fromString(args[1]), Float.parseFloat(args[2])));
-            case "propose", "vote", "plugins", "invite", "join", "unhost", "hosts" -> { return votes.command(sender, sub, args); }
+            case "propose", "vote", "plugins", "invite", "join", "unhost", "hosts", "maintenance", "netcut",
+                 "claim", "unclaim", "areas", "accept", "decline", "homeof", "testjoin", "testmove" -> { return votes.command(sender, sub, args); }
+            // Test helper: could this player (uuid, or "none" for the world itself) change this block?
+            case "cando" -> {
+                if (args.length < 5) return false;
+                World w = args.length > 5 ? Ids.world(args[5]) : Bukkit.getWorlds().getFirst();
+                UUID who = args[1].equals("none") ? null : Ids.parse(args[1]);
+                boolean ok = protect.canChange(who, new org.bukkit.Location(w, Integer.parseInt(args[2]), Integer.parseInt(args[3]), Integer.parseInt(args[4])));
+                sender.sendMessage("CANDO " + (ok ? "yes" : "no"));
+            }
             default -> { return false; }
         }
         return true;

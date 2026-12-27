@@ -39,6 +39,27 @@ pub struct Config {
     /// A start that writes nothing to the server log for this long without finishing has failed.
     #[serde(default = "default_startup_timeout")]
     pub startup_timeout_secs: u64,
+    /// With no other host heard from for this long, check this home's own internet; if it is down,
+    /// freeze the world until contact is back (maintenance mode).
+    #[serde(default = "default_pause_after")]
+    pub pause_after_secs: u64,
+    /// Well-known addresses ("ip:port", TCP) for the internet check. Any one answering = working.
+    #[serde(default = "default_internet_check")]
+    pub internet_check: Vec<String>,
+    /// Test only: accept `netcut` requests, which drop and refuse every link to other homes.
+    #[serde(default)]
+    pub test_hooks: bool,
+    /// Test only (needs test_hooks): run as if this home's clock were off by this many ms.
+    #[serde(default)]
+    pub clock_offset_ms: i64,
+}
+
+fn default_pause_after() -> u64 {
+    20
+}
+
+fn default_internet_check() -> Vec<String> {
+    ["1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443", "208.67.222.222:443"].map(String::from).to_vec()
 }
 
 fn default_startup_timeout() -> u64 {

@@ -16,6 +16,7 @@ use crate::hlc::{self, Hlc};
 use crate::install::{self, Inst, Installer, Wanted};
 use crate::hosts::{self, HostBook};
 use crate::plugins::{self, Event, Kind, Registry, Status};
+use crate::land::{self, Land};
 use crate::store::Store;
 use crate::pb::{self, change, envelope::Body, Envelope, Stamp};
 use iroh::{EndpointId, PublicKey, SecretKey};
@@ -58,7 +59,22 @@ struct State {
     installer: Installer,
     /// Notices for the ops that wait for the game server to connect.
     notices: Vec<String>,
+    /// Maintenance mode: the world is frozen until contact is back.
+    paused: bool,
+    /// Player homes and protected areas.
+    land: Land,
+    /// The areas as last sent to the game server.
+    areas_sent: Vec<pb::Area>,
+    /// Players who asked to move their home here, by uuid: (name, old home, when asked).
+    moves: HashMap<Vec<u8>, (String, String, std::time::Instant)>,
 }
+
+/// How long after losing a home its area gets a wall (spec: 30 seconds).
+const WALL_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a move request waits for this home's host.
+const MOVE_ASK_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// The widest area a home may claim, in blocks per side.
+const MAX_AREA: i32 = 512;
 
 #[derive(Clone)]
 pub struct Hub {
@@ -76,6 +92,24 @@ pub struct Hub {
     hosts_tx: Arc<watch::Sender<Vec<pb::Host>>>,
     /// The invite code this home is joining with, if it is joining.
     join_tx: Arc<watch::Sender<Option<String>>>,
+    /// When a frame last came from another home (wall ms).
+    last_heard: Arc<std::sync::atomic::AtomicI64>,
+    /// Test only: links to other homes are cut (see `netcut`).
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    test_hooks: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// What this home can reach right now, for maintenance mode.
+pub struct Contact {
+    /// Other homes on the host list.
+    pub others: usize,
+    pub linked: usize,
+    /// Linked homes that have sent everything they had since the link came up.
+    pub caught_up: usize,
+    /// Every other host that is not linked said goodbye (shut down normally).
+    pub rest_off: bool,
+    /// Milliseconds since anything came from another home.
+    pub quiet_ms: i64,
 }
 
 /// Where a home waiting to join stands.
@@ -88,7 +122,15 @@ pub enum GuestState {
 #[derive(Default)]
 struct Links {
     mine: std::collections::BTreeSet<String>,
+    /// Linked homes whose answer to our Have has fully arrived.
+    caught_up: std::collections::BTreeSet<String>,
+    /// Homes that said goodbye: shut down, not cut off. Cleared when they link again.
+    off: std::collections::BTreeSet<String>,
     theirs: HashMap<String, std::collections::HashSet<String>>,
+    /// Each linked home's clock minus ours, in ms, from its latest Have.
+    clocks: HashMap<String, i64>,
+    /// Homes whose area is sealed here, and since when.
+    sealed: HashMap<String, std::time::Instant>,
 }
 
 pub fn is_live(env: &Envelope) -> bool {
@@ -110,6 +152,7 @@ impl Hub {
         let next_seq = store.max_seq(&home_id) + 1;
         // Proposals and votes: replayed from the log, so every home works them out the same way.
         let mut registry = Registry::new(book);
+        let mut land = Land::default();
         let version = registry.host_list_version();
         match store.missing(&HashMap::new(), None, None) {
             Ok(all) => {
@@ -120,6 +163,8 @@ impl Hub {
                         Some(change::Body::Vote(v)) => drop(registry.add_vote(&s, v)),
                         Some(change::Body::Hosts(l)) => drop(registry.add_host_list(&s, l)),
                         Some(change::Body::Invite(i)) => drop(registry.add_invite(&s, i)),
+                        Some(change::Body::Registration(r)) if land::valid_home(&r) => drop(land.add_home(&s, r)),
+                        Some(change::Body::Claim(c)) if land::valid_claim(&c) => land.add_claim(&s, c),
                         _ => {}
                     }
                 }
@@ -146,6 +191,10 @@ impl Hub {
                 registry,
                 installer,
                 notices: Vec::new(),
+                paused: false,
+                land,
+                areas_sent: Vec::new(),
+                moves: HashMap::new(),
             })),
             home_id,
             key,
@@ -156,6 +205,9 @@ impl Hub {
             announce: Arc::new(announce),
             hosts_tx: Arc::new(hosts_tx),
             join_tx: Arc::new(join_tx),
+            last_heard: Arc::new(std::sync::atomic::AtomicI64::new(hlc::mono_ms())),
+            cut: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            test_hooks: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -242,8 +294,17 @@ impl Hub {
             let env = Envelope { body: Some(Body::Presence(p.clone())) };
             let _ = tx.send(Arc::new(frame::encode(&env)));
         }
+        if st.paused {
+            let m = pb::Maintenance { on: true, reason: "no contact with other homes, and this home's internet is down".into() };
+            let _ = tx.send(Arc::new(frame::encode(&Envelope { body: Some(Body::Maintenance(m)) })));
+        }
         st.game_clean = false;
         st.game = Some(tx);
+        self.send_homes(&mut st);
+        st.areas_sent.clear();
+        drop(st);
+        self.refresh_areas();
+        let mut st = self.state.lock().unwrap();
         let waiting = std::mem::take(&mut st.notices);
         if !waiting.is_empty() {
             Self::notify(&mut st, 0, waiting);
@@ -318,6 +379,9 @@ impl Hub {
                 }
                 Some(Body::Presence(p)) => {
                     p.home_id = self.home_id.clone();
+                    if p.online && p.player_id.len() == 16 && st.land.home_of(&p.player_id).is_none() {
+                        self.register(&mut st, p.player_id.clone(), p.name.clone(), false);
+                    }
                     if p.online {
                         st.presence.insert(p.player_id.clone(), (p.clone(), true));
                     } else {
@@ -342,6 +406,10 @@ impl Hub {
 
     /// A frame from a peer.
     pub fn from_peer(&self, peer: EndpointId, peer_home: &str, env: Envelope) {
+        if self.cut.load(std::sync::atomic::Ordering::Relaxed) {
+            return; // test: as if the frame never arrived
+        }
+        self.last_heard.store(hlc::mono_ms(), std::sync::atomic::Ordering::Relaxed);
         let mut st = self.state.lock().unwrap();
         match &env.body {
             Some(Body::Change(c)) => {
@@ -349,6 +417,7 @@ impl Hub {
                 if stamp.home_id == self.home_id || st.store.has(&stamp.home_id, c.home_seq) {
                     return; // our own change coming back, or a repeat
                 }
+                let (mut land_changed, mut areas_changed) = (false, false);
                 // Proposals and votes must carry a host's signature, or they are not kept or passed on.
                 let event = match &c.body {
                     Some(change::Body::Proposal(p)) => {
@@ -379,6 +448,23 @@ impl Hub {
                         }
                         st.registry.add_invite(stamp, i.clone())
                     }
+                    Some(change::Body::Registration(r)) => {
+                        if !land::valid_home(r) {
+                            tracing::warn!(home = %peer_home, "dropped a player home with a bad signature");
+                            return;
+                        }
+                        land_changed |= st.land.add_home(stamp, r.clone());
+                        vec![]
+                    }
+                    Some(change::Body::Claim(cl)) => {
+                        if !land::valid_claim(cl) {
+                            tracing::warn!(home = %peer_home, "dropped a claim with a bad signature");
+                            return;
+                        }
+                        st.land.add_claim(stamp, cl.clone());
+                        areas_changed = true;
+                        vec![]
+                    }
                     _ => vec![],
                 };
                 let skew = st.hlc.observe(stamp);
@@ -392,10 +478,21 @@ impl Hub {
                 self.send_peers(Some(peer), Lane::Reliable, &env);
                 // After the change is saved and passed on, so votes this causes come after it.
                 self.on_events(&mut st, event);
+                if land_changed {
+                    self.send_homes(&mut st);
+                }
+                if areas_changed {
+                    drop(st);
+                    self.refresh_areas();
+                }
             }
             Some(Body::Have(h)) => {
-                let (n, bytes) = Self::catch_up(&mut st, &h.seen, None, None);
+                if h.wall_ms != 0 {
+                    self.links.lock().unwrap().clocks.insert(peer_home.to_string(), h.wall_ms - hlc::wall_ms());
+                }
+                let (n, mut bytes) = Self::catch_up(&mut st, &h.seen, None, None);
                 tracing::info!(home = %peer_home, changes = n, "catching up a home");
+                bytes.extend(frame::encode(&Envelope { body: Some(Body::CaughtUp(pb::CaughtUp {})) }));
                 // Sent even when empty: it tells the link the peer is caught up.
                 let _ = self.to_peers.send(Outbound { from: None, to: Some(peer), lane: Lane::Reliable, bytes: Arc::new(bytes), origin: None });
             }
@@ -413,7 +510,21 @@ impl Hub {
             }
             Some(Body::Goodbye(_)) => {
                 drop(st);
+                self.links.lock().unwrap().off.insert(peer_home.to_string());
+                tracing::info!(home = %peer_home, "home shut down");
                 self.peer_gone(peer_home);
+            }
+            Some(Body::CaughtUp(_)) => {
+                drop(st);
+                if self.links.lock().unwrap().caught_up.insert(peer_home.to_string()) {
+                    tracing::info!(home = %peer_home, "caught up from home");
+                }
+            }
+            Some(Body::MoveAsk(m)) => {
+                if m.to_home == self.home_id {
+                    let lines = self.move_asked(&mut st, m.clone());
+                    Self::notify(&mut st, 0, lines);
+                }
             }
             Some(Body::Links(l)) => {
                 drop(st);
@@ -425,7 +536,7 @@ impl Hub {
 
     /// What this home holds, to send a peer right after Hello.
     pub fn have(&self) -> pb::Have {
-        pb::Have { seen: self.state.lock().unwrap().store.have(), own_after: None }
+        pb::Have { seen: self.state.lock().unwrap().store.have(), own_after: None, wall_ms: hlc::wall_ms() }
     }
 
     /// Frames to send a peer right after it connects: who is playing here now.
@@ -447,7 +558,12 @@ impl Hub {
                 Self::save_hosts(&st, &self.data_dir);
             }
         }
-        if self.links.lock().unwrap().mine.insert(peer_home.to_string()) {
+        let new = {
+            let mut l = self.links.lock().unwrap();
+            l.off.remove(peer_home);
+            l.mine.insert(peer_home.to_string())
+        };
+        if new {
             self.send_links();
         }
     }
@@ -468,6 +584,8 @@ impl Hub {
         let changed = {
             let mut l = self.links.lock().unwrap();
             l.theirs.remove(peer_home);
+            l.caught_up.remove(peer_home);
+            l.clocks.remove(peer_home);
             l.mine.remove(peer_home)
         };
         if changed {
@@ -482,6 +600,62 @@ impl Hub {
     pub fn say_goodbye(&self) {
         let env = Envelope { body: Some(Body::Goodbye(pb::Goodbye { home_id: self.home_id.clone() })) };
         self.send_peers(None, Lane::Reliable, &env);
+    }
+
+    // ---- Maintenance mode ----
+
+    pub fn contact(&self) -> Contact {
+        let hosts: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            st.registry.book.current().hosts.iter().filter(|h| h.public_key != self.key.public().as_bytes()).map(|h| h.home_id.clone()).collect()
+        };
+        let l = self.links.lock().unwrap();
+        Contact {
+            others: hosts.len(),
+            linked: l.mine.len(),
+            caught_up: l.caught_up.len(),
+            rest_off: hosts.iter().all(|h| l.mine.contains(h) || l.off.contains(h)),
+            quiet_ms: hlc::mono_ms() - self.last_heard.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// Each linked home's clock minus ours (ms).
+    pub fn clocks(&self) -> Vec<(String, i64)> {
+        self.links.lock().unwrap().clocks.iter().map(|(h, d)| (h.clone(), *d)).collect()
+    }
+
+    pub fn paused(&self) -> bool {
+        self.state.lock().unwrap().paused
+    }
+
+    /// Freeze or unfreeze the game server's world, and tell the ops why.
+    pub fn set_paused(&self, on: bool, reason: &str, lines: Vec<String>) {
+        let mut st = self.state.lock().unwrap();
+        if st.paused == on {
+            return;
+        }
+        st.paused = on;
+        tracing::warn!(on, reason, "maintenance mode");
+        let env = Envelope { body: Some(Body::Maintenance(pb::Maintenance { on, reason: reason.into() })) };
+        if let Some(tx) = &st.game {
+            let _ = tx.send(Arc::new(frame::encode(&env)));
+        }
+        Self::notify(&mut st, 0, lines);
+    }
+
+    /// Tell the ops something (from outside a request).
+    pub fn note(&self, lines: Vec<String>) {
+        let mut st = self.state.lock().unwrap();
+        Self::notify(&mut st, 0, lines);
+    }
+
+    pub fn enable_test_hooks(&self) {
+        self.test_hooks.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Test only: links to other homes are cut.
+    pub fn is_cut(&self) -> bool {
+        self.cut.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     // ---- Plugins ----
@@ -733,6 +907,31 @@ impl Hub {
             "join" => self.join(st, &r),
             "unhost" => self.unhost(st, &r),
             "hosts" => self.hosts_list(st),
+            "netcut" if self.test_hooks.load(std::sync::atomic::Ordering::Relaxed) => {
+                self.cut.store(r.flag, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(cut = r.flag, "test: links to other homes {}", if r.flag { "cut" } else { "restored" });
+                vec![format!("Test: links to other homes {}.", if r.flag { "cut" } else { "restored" })]
+            }
+            "claim" => self.claim(st, &r),
+            "unclaim" => self.unclaim(st, &r),
+            "areas" => self.areas_list(st),
+            "homeof" => self.home_line(st, &r),
+            "reregister" => self.reregister(st, &r),
+            "accept" => self.accept_move(st, &r),
+            "decline" => self.decline_move(st, &r),
+            "testjoin" if self.test_hooks.load(std::sync::atomic::Ordering::Relaxed) => {
+                // Test: register a made-up player here as if they had just joined for the first time.
+                let uuid = Self::uuid_arg(&r.arg);
+                match uuid {
+                    Some(u) if st.land.home_of(&u).is_none() => {
+                        self.register(st, u, r.name.clone(), false);
+                        vec![format!("Test: {} registered here.", r.name)]
+                    }
+                    Some(_) => vec!["Test: that player has a home already.".into()],
+                    None => vec!["Test: give a uuid as 32 hex digits.".into()],
+                }
+            }
+            "maintenance" => vec![if st.paused { "Maintenance mode: on (frozen until contact is back).".into() } else { "Maintenance mode: off.".into() }],
             "list" => self.list(st),
             "retry" => match st.registry.find(&r.arg) {
                 Ok(h) => {
@@ -1168,5 +1367,231 @@ impl Hub {
     pub fn join_note(&self, line: String) {
         let mut st = self.state.lock().unwrap();
         Self::notify(&mut st, 0, vec![line]);
+    }
+
+    // ---- Player homes and protected areas ----
+
+    fn uuid_arg(s: &str) -> Option<Vec<u8>> {
+        let h: String = s.chars().filter(|c| *c != '-').collect();
+        if h.len() != 32 {
+            return None;
+        }
+        (0..16).map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).ok()).collect()
+    }
+
+    fn player_label(r: &pb::PlayerHome) -> String {
+        if r.player_name.is_empty() { plugins::hex(&r.player_uuid)[..8].to_string() } else { r.player_name.clone() }
+    }
+
+    /// Record that `uuid` belongs to this home (first join, or an accepted move), and share it.
+    fn register(&self, st: &mut State, uuid: Vec<u8>, name: String, moved: bool) {
+        let mut r = pb::PlayerHome { player_uuid: uuid.clone(), home_id: self.home_id.clone(), moved, player_name: name, ..Default::default() };
+        land::sign_home(&self.key, &mut r);
+        let stamp = self.local_change(st, change::Body::Registration(r.clone()), uuid);
+        tracing::info!(player = %Self::player_label(&r), moved, "player registered to this home");
+        if st.land.add_home(&stamp, r) {
+            self.send_homes(st);
+        }
+    }
+
+    /// Hand the game server every player's home.
+    fn send_homes(&self, st: &mut State) {
+        let homes = pb::PlayerHomes { homes: st.land.homes(), self_home: self.home_id.clone() };
+        Self::send_game(st, &Envelope { body: Some(Body::Homes(homes)) });
+    }
+
+    /// Work out which areas are sealed and walled here, and tell the game server when that changes.
+    /// An area is sealed while its home is not linked to this one or has not caught us up yet; the
+    /// wall follows 30 seconds later. This home's own area is never sealed here.
+    pub fn refresh_areas(&self) {
+        let mut st = self.state.lock().unwrap();
+        let keys: Vec<Vec<u8>> = st.registry.book.current_keys().iter().cloned().collect();
+        let areas = st.land.areas(&keys);
+        let now = std::time::Instant::now();
+        let mut notes = Vec::new();
+        let out: Vec<pb::Area> = {
+            let mut l = self.links.lock().unwrap();
+            let mut sealed_now = HashMap::new();
+            let out = areas
+                .iter()
+                .map(|a| {
+                    let open = a.home_id == self.home_id || (l.mine.contains(&a.home_id) && l.caught_up.contains(&a.home_id));
+                    let mut walled = false;
+                    if !open {
+                        let since = *l.sealed.get(&a.home_id).unwrap_or(&now);
+                        walled = now.duration_since(since) >= WALL_AFTER;
+                        sealed_now.insert(a.home_id.clone(), since);
+                    }
+                    pb::Area { home_id: a.home_id.clone(), dimension: a.dimension.clone(), x1: a.x1, z1: a.z1, x2: a.x2, z2: a.z2, sealed: !open, walled }
+                })
+                .collect();
+            for h in sealed_now.keys() {
+                if !l.sealed.contains_key(h) {
+                    notes.push(format!("{h} is unreachable: its protected area is sealed here (a wall follows in 30 seconds)."));
+                }
+            }
+            for h in l.sealed.keys() {
+                if !sealed_now.contains_key(h) && areas.iter().any(|a| &a.home_id == h) {
+                    notes.push(format!("{h} is back and its changes are in: its protected area is open again."));
+                }
+            }
+            l.sealed = sealed_now;
+            out
+        };
+        for n in &notes {
+            tracing::info!("{n}");
+        }
+        if out != st.areas_sent {
+            st.areas_sent = out.clone();
+            Self::send_game(&mut st, &Envelope { body: Some(Body::Areas(pb::Areas { areas: out })) });
+        }
+        if !notes.is_empty() {
+            Self::notify(&mut st, 0, notes);
+        }
+    }
+
+    fn host_check(&self, st: &State, what: &str) -> Option<String> {
+        if st.registry.is_host(self.key.public().as_bytes()) { None } else { Some(format!("This home is not a host, so it cannot {what}.")) }
+    }
+
+    /// `claim <dimension> <x1> <z1> <x2> <z2>`, worked out by the game server from the op's position.
+    fn claim(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
+        if let Some(e) = self.host_check(st, "claim an area") {
+            return vec![e];
+        }
+        let p: Vec<&str> = r.arg.split_whitespace().collect();
+        let nums: Vec<i32> = p.iter().skip(1).filter_map(|v| v.parse().ok()).collect();
+        if p.len() != 5 || nums.len() != 4 {
+            return vec!["Usage: claim <dimension> <x1> <z1> <x2> <z2>".into()];
+        }
+        let (x1, x2) = (nums[0].min(nums[2]), nums[0].max(nums[2]));
+        let (z1, z2) = (nums[1].min(nums[3]), nums[1].max(nums[3]));
+        if x2 - x1 + 1 > MAX_AREA || z2 - z1 + 1 > MAX_AREA {
+            return vec![format!("That is too big: an area is at most {MAX_AREA} blocks across.")];
+        }
+        let keys: Vec<Vec<u8>> = st.registry.book.current_keys().iter().cloned().collect();
+        if let Some(other) = st.land.clash(&keys, self.key.public().as_bytes(), p[0], x1, z1, x2, z2) {
+            return vec![format!("That overlaps {other}'s protected area; pick a spot clear of it.")];
+        }
+        let mut c = pb::Claim { home_id: self.home_id.clone(), dimension: p[0].to_string(), x1, z1, x2, z2, ..Default::default() };
+        land::sign_claim(&self.key, &mut c);
+        let stamp = self.local_change(st, change::Body::Claim(c.clone()), r.player_uuid.clone());
+        st.land.add_claim(&stamp, c);
+        let replaced = st.areas_sent.iter().any(|a| a.home_id == self.home_id);
+        let ann = format!("{} claimed a protected area in {}: x {x1}..{x2}, z {z1}..{z2}.", self.home_id, p[0]);
+        Self::notify(st, 0, vec![ann]);
+        vec![if replaced { "Claimed; it replaces this home's earlier area.".into() } else { "Claimed.".into() }]
+    }
+
+    fn unclaim(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
+        if let Some(e) = self.host_check(st, "release an area") {
+            return vec![e];
+        }
+        let keys: Vec<Vec<u8>> = st.registry.book.current_keys().iter().cloned().collect();
+        let me = self.key.public().as_bytes().to_vec();
+        if !st.land.areas(&keys).iter().any(|a| a.home_key == me) {
+            return vec!["This home has no protected area.".into()];
+        }
+        let mut c = pb::Claim { home_id: self.home_id.clone(), release: true, ..Default::default() };
+        land::sign_claim(&self.key, &mut c);
+        let stamp = self.local_change(st, change::Body::Claim(c.clone()), r.player_uuid.clone());
+        st.land.add_claim(&stamp, c);
+        vec!["This home's protected area is released.".into()]
+    }
+
+    fn areas_list(&self, st: &mut State) -> Vec<String> {
+        let keys: Vec<Vec<u8>> = st.registry.book.current_keys().iter().cloned().collect();
+        let areas = st.land.areas(&keys);
+        if areas.is_empty() {
+            return vec!["No home has a protected area.".into()];
+        }
+        let sealed = self.links.lock().unwrap().sealed.clone();
+        let now = std::time::Instant::now();
+        areas
+            .iter()
+            .map(|a| {
+                let state = match sealed.get(&a.home_id) {
+                    None => "open".to_string(),
+                    Some(t) if now.duration_since(*t) >= WALL_AFTER => "sealed, walled".into(),
+                    Some(_) => "sealed".into(),
+                };
+                let n = st.land.homes().iter().filter(|h| h.home_id == a.home_id).count();
+                format!("{}: {} x {}..{}, z {}..{} ({state}; {n} registered players)", a.home_id, a.dimension, a.x1, a.x2, a.z1, a.z2)
+            })
+            .collect()
+    }
+
+    fn home_line(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
+        let who = if r.player_name.is_empty() { "That player".to_string() } else { r.player_name.clone() };
+        match st.land.home_of(&r.player_uuid) {
+            Some(h) => vec![format!("{who}'s home is {}.", h.home_id)],
+            None => vec![format!("{who} has no home yet.")],
+        }
+    }
+
+    /// `/reregister [home]`, confirmed in the game: ask the new home to take the player.
+    fn reregister(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
+        if r.player_uuid.len() != 16 {
+            return vec!["Only a player can move their own home.".into()];
+        }
+        let to = if r.arg.is_empty() { self.home_id.clone() } else { r.arg.clone() };
+        let from = st.land.home_of(&r.player_uuid).map(|h| h.home_id.clone()).unwrap_or_default();
+        if from == to {
+            return vec![format!("Your home is {to} already.")];
+        }
+        let m = pb::MoveAsk { player_uuid: r.player_uuid.clone(), player_name: r.player_name.clone(), to_home: to.clone(), from_home: from };
+        if to == self.home_id {
+            let lines = self.move_asked(st, m);
+            Self::notify(st, 0, lines);
+        } else {
+            if !st.registry.book.current().hosts.iter().any(|h| h.home_id == to) {
+                return vec![format!("No home is called {to}.")];
+            }
+            if !self.links.lock().unwrap().mine.contains(&to) {
+                return vec![format!("{to} cannot be reached right now; the new home must be online to accept.")];
+            }
+            self.send_peers(None, Lane::Reliable, &Envelope { body: Some(Body::MoveAsk(m)) });
+        }
+        vec![format!("Asked {to} to take you. Its host accepts in the game; until then your home stays as it is.")]
+    }
+
+    fn move_asked(&self, st: &mut State, m: pb::MoveAsk) -> Vec<String> {
+        let now = std::time::Instant::now();
+        st.moves.retain(|_, (_, _, t)| now.duration_since(*t) < MOVE_ASK_FOR);
+        let name = if m.player_name.is_empty() { plugins::hex(&m.player_uuid)[..8].to_string() } else { m.player_name.clone() };
+        let from = if m.from_home.is_empty() { "no home".to_string() } else { m.from_home.clone() };
+        st.moves.insert(m.player_uuid, (name.clone(), from.clone(), now));
+        tracing::info!(player = %name, from = %from, "a player asks to move home here");
+        vec![format!("{name} asks to move their home here from {from}. A host accepts with /dirtblock accept {name} (or decline); the ask lasts 30 minutes.")]
+    }
+
+    fn find_move(st: &mut State, name: &str) -> Option<Vec<u8>> {
+        let now = std::time::Instant::now();
+        st.moves.retain(|_, (_, _, t)| now.duration_since(*t) < MOVE_ASK_FOR);
+        st.moves.iter().find(|(_, (n, _, _))| n.eq_ignore_ascii_case(name)).map(|(u, _)| u.clone())
+    }
+
+    fn accept_move(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
+        if let Some(e) = self.host_check(st, "take players") {
+            return vec![e];
+        }
+        let Some(uuid) = Self::find_move(st, &r.arg) else {
+            return vec![format!("Nobody called {} is waiting to move here.", r.arg)];
+        };
+        let (name, from, _) = st.moves.remove(&uuid).unwrap();
+        self.register(st, uuid, name.clone(), true);
+        let line = format!("{name} moved their home from {from} to {}.", self.home_id);
+        Self::notify(st, 0, vec![line.clone()]);
+        vec![line]
+    }
+
+    fn decline_move(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
+        match Self::find_move(st, &r.arg) {
+            Some(uuid) => {
+                st.moves.remove(&uuid);
+                vec![format!("Declined: {} stays with their current home.", r.arg)]
+            }
+            None => vec![format!("Nobody called {} is waiting to move here.", r.arg)],
+        }
     }
 }

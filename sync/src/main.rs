@@ -14,6 +14,8 @@ mod hosts;
 mod hub;
 mod install;
 mod local;
+mod land;
+mod maint;
 mod peers;
 mod plugins;
 mod store;
@@ -60,16 +62,42 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        "blocks" => {
+            // The block state the change log settles to (newest stamp wins per block), as a count
+            // and a digest: homes that hold the same world print the same line.
+            use sha2::Digest;
+            let cfg = config::Config::load(&cfg_path)?;
+            let mut store = store::Store::open(&cfg.data_dir)?;
+            let mut last: std::collections::BTreeMap<(String, i32, i32, i32), (pb::Stamp, String)> = Default::default();
+            for c in store.missing(&Default::default(), None, None)? {
+                let (Some(st), Some(pb::change::Body::Block(b))) = (c.stamp, c.body) else { continue };
+                let k = (b.dimension.clone(), b.x, b.y, b.z);
+                if last.get(&k).is_none_or(|(s, _)| hlc::cmp(s, &st) == std::cmp::Ordering::Less) {
+                    last.insert(k, (st, b.new_state));
+                }
+            }
+            let mut h = sha2::Sha256::new();
+            for ((d, x, y, z), (_, state)) in &last {
+                h.update(format!("{d} {x} {y} {z} {state}\n").as_bytes());
+            }
+            let hex: String = h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+            println!("blocks={} digest={hex}", last.len());
+            Ok(())
+        }
         "run" => {
             let cfg = config::Config::load(&cfg_path)
                 .with_context(|| format!("loading {}", cfg_path.display()))?;
             run(cfg).await
         }
-        other => anyhow::bail!("unknown command {other:?}; use `run [config]`, `id [config]` or `have [config]`"),
+        other => anyhow::bail!("unknown command {other:?}; use `run [config]`, `id [config]`, `have [config]` or `blocks [config]`"),
     }
 }
 
 async fn run(cfg: config::Config) -> Result<()> {
+    if cfg.test_hooks && cfg.clock_offset_ms != 0 {
+        hlc::set_test_offset(cfg.clock_offset_ms);
+        tracing::warn!(offset_ms = cfg.clock_offset_ms, "test: this home's clock is shifted");
+    }
     let key = config::load_or_create_key(&cfg.data_dir)?;
     let store = store::Store::open(&cfg.data_dir)?;
     let book = match hosts::load(&cfg.data_dir)? {
@@ -120,17 +148,26 @@ async fn run(cfg: config::Config) -> Result<()> {
     let endpoint = peers::bind(key, &cfg).await?;
     tracing::info!(home = %cfg.home_id, id = %endpoint.id(), port = cfg.local_port, "sync service up");
 
+    if cfg.test_hooks {
+        hub.enable_test_hooks();
+    }
+    tokio::spawn(maint::run(hub.clone(), std::time::Duration::from_secs(cfg.pause_after_secs), cfg.internet_check.clone()));
     let local = tokio::spawn(local::serve(cfg.local_port, hub.clone()));
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let net = tokio::spawn(peers::run(endpoint.clone(), cfg.clone(), hub.clone()));
 
     tokio::select! {
         r = local => r??,
         r = net => r??,
-        _ = tokio::signal::ctrl_c() => {
+        _ = async { tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} } } => {
             tracing::info!("shutting down");
             hub.say_goodbye();
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            endpoint.close().await;
+            // Closing waits for peers to acknowledge; don't let a slow one hold the change log.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), endpoint.close()).await;
+            tracing::info!("stopped");
+            // Every change is already written; leave now rather than wait on tasks still running.
+            std::process::exit(0);
         }
     }
     Ok(())

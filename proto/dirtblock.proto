@@ -25,6 +25,7 @@ message Change {
     ContainerChange container = 13;
     HostList hosts = 14;      // A proposed new host list
     Invite invite = 15;
+    Claim claim = 16;
   }
 }
 // The day clock: from set_at_ms on, the time is full_time plus one tick per 50 ms of wall time.
@@ -73,10 +74,22 @@ message ChatMessage {
   string text = 1;
   string player_name = 2;     // Shown in chat; player_id stays the identity
 }
+// A player's home. The first record made for a player wins (earliest stamp); a moved record
+// (/reregister) replaces it, and the latest moved record wins.
 message PlayerHome {
   bytes player_uuid = 1; string home_id = 2;
   bytes signature = 3;        // Made by that home's server
   bool moved = 4;             // True for /reregister
+  bytes home_key = 5;         // That home's public key, which made the signature
+  string player_name = 6;     // For messages only
+}
+// A home's protected area: full height, x1..=x2 and z1..=z2. A home's latest claim replaces its
+// earlier one; a claim that overlaps another home's area (taken earlier) is void. Areas of homes
+// no longer on the host list are released.
+message Claim {
+  string home_id = 1; bytes home_key = 2; bytes signature = 3;
+  string dimension = 4; sint32 x1 = 5; sint32 z1 = 6; sint32 x2 = 7; sint32 z2 = 8;
+  bool release = 9;
 }
 
 // Sent before a normal shutdown
@@ -85,7 +98,7 @@ message Goodbye { string home_id = 1; }
 // Catching up: the highest home_seq held from each home
 // Game server to its sync service: changes it holds from each home, by seq. own_after: this
 // home's own changes stamped after it are not in the saved world (it crashed): send them back.
-message Have { map<string, uint64> seen = 1; Stamp own_after = 2; }
+message Have { map<string, uint64> seen = 1; Stamp own_after = 2; int64 wall_ms = 3; } // wall_ms: sender's clock, for skew warnings
 // Sync service to its game server: this change is saved in the log; the game can forget it.
 message Ack { int64 time_ms = 1; uint32 counter = 2; }
 message ChunkHash { string dimension = 1; sint32 x = 2; sint32 z = 3; bytes hash = 4; }
@@ -109,13 +122,6 @@ message PlayerPresence {
   string skin_value = 4;      // Mojang "textures" property, base64
   string skin_signature = 5;
   string home_id = 6;         // The home the player is connected to
-}
-
-// Protected area; released = true removes it
-message Claim {
-  Stamp stamp = 1; string home_id = 2; string dimension = 3;
-  sint32 min_x = 4; sint32 min_z = 5; sint32 max_x = 6; sint32 max_z = 7;
-  bool released = 8; bytes signature = 9;
 }
 
 // Plugins and hosts
@@ -186,8 +192,32 @@ message Envelope {
     Hit hit = 14;
     Links links = 15;             // Between sync services only
     HostHistory welcome = 16;     // To a home whose join was approved
+    Maintenance maintenance = 17; // Sync service to its own game server only
+    CaughtUp caught_up = 18;      // Between sync services: ends the answer to a Have
+    Areas areas = 19;             // Sync service to its own game server only
+    PlayerHomes homes = 20;       // Sync service to its own game server only
+    MoveAsk move_ask = 21;        // Between sync services: a player asks to move home
   }
 }
+
+// Every protected area, and whether it is sealed here (its home is out of reach): sealed freezes
+// it for players of other homes at once, walled keeps them out too (after 30 seconds).
+message Area {
+  string home_id = 1; string dimension = 2; sint32 x1 = 3; sint32 z1 = 4; sint32 x2 = 5; sint32 z2 = 6;
+  bool sealed = 7; bool walled = 8;
+}
+message Areas { repeated Area areas = 1; }
+// Every registered player's home, and this home's own id.
+message PlayerHomes { repeated PlayerHome homes = 1; string self_home = 2; }
+// To the home a player wants to move to; its host accepts with /dirtblock accept.
+message MoveAsk { bytes player_uuid = 1; string player_name = 2; string to_home = 3; string from_home = 4; }
+
+// The home lost contact with every other home and its own internet is down: freeze the world
+// (on), or contact is back and missed changes are in: run again (off).
+message Maintenance { bool on = 1; string reason = 2; }
+
+// Sent after the changes that answer a peer's Have: the peer now holds everything we had.
+message CaughtUp {}
 
 // The homes a sync service is linked to right now, sent to its peers when that changes and every
 // few seconds. A home does not pass a change on to a peer that is linked to the change's home:

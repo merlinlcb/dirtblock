@@ -6,8 +6,14 @@ description: Shares one live world between independent home servers.
 commands:
   dirtblock:
     description: Dirtblock status and tools
-    usage: /dirtblock [status|getblock x y z|setblock x y z data|drop x y z item [count]|say text|clashes [n]|restore n kept/lost|check [cx cz]|propose file.jar [noshare]|propose remove name|vote id yes/no|plugins [retry id]|hosts|invite|join code|unhost home]
+    usage: /dirtblock [status|getblock x y z|setblock x y z data|drop x y z item [count]|say text|clashes [n]|restore n kept/lost|check [cx cz]|propose file.jar [noshare]|propose remove name|vote id yes/no|plugins [retry id]|hosts|invite|join code|unhost home|maintenance|claim radius|unclaim|areas|accept player|decline player|homeof player]
     permission: dirtblock.admin
+  reregister:
+    description: Move your home to this server, or to the named one
+    usage: /reregister [home] [confirm]
+    permission: dirtblock.reregister
 permissions:
+  dirtblock.reregister:
+    default: true
   dirtblock.admin:
     default: op

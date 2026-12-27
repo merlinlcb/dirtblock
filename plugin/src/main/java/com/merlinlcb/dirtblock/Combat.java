@@ -89,6 +89,7 @@ final class Combat implements Listener {
      */
     @EventHandler(priority = EventPriority.LOWEST)
     public void onDamage(EntityDamageEvent e) {
+        if (plugin.maintenance().on()) return; // frozen: Maintenance cancels it, and no hit goes out
         Entity t = e.getEntity();
         UUID player = plugin.remote().playerOf(t);
         boolean copy = player == null && SharedMobs.shared(t) && mobs.isCopy(t);

@@ -13,11 +13,25 @@ pub struct Hlc {
 /// How far ahead of our clock a remote stamp may be before we warn (spec: 5-minute test).
 pub const SKEW_WARN_MS: i64 = 60_000;
 
+/// Test only (`clock_offset_ms` with `test_hooks`): pretend this home's clock is off by this much.
+static TEST_OFFSET_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub fn set_test_offset(ms: i64) {
+    TEST_OFFSET_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn wall_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+        + TEST_OFFSET_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Milliseconds since this process started; never jumps when the wall clock is corrected.
+pub fn mono_ms() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as i64
 }
 
 impl Hlc {

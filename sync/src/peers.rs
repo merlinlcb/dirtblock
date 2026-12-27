@@ -76,6 +76,7 @@ pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
     *net.allowed.lock().unwrap() = first_hosts.iter().filter_map(|h| key_of(&h.public_key)).collect();
     tokio::spawn(manage_hosts(net.clone(), direct));
     tokio::spawn(join_loop(net.clone()));
+    tokio::spawn(cut_watch(net.clone()));
 
     while let Some(incoming) = endpoint.accept().await {
         let net = net.clone();
@@ -88,6 +89,10 @@ pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
                 Err(e) => return tracing::debug!("incoming failed: {e:#}"),
             };
             let peer = conn.remote_id();
+            if net.hub.is_cut() {
+                conn.close(5u32.into(), b"cut (test)");
+                return;
+            }
             if !net.allowed.lock().unwrap().contains(&peer) {
                 if let Err(e) = guest(net, conn).await {
                     tracing::info!(%peer, "guest link ended: {e:#}");
@@ -100,6 +105,19 @@ pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Test only: while links are cut, close any that exist.
+async fn cut_watch(net: Net) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if net.hub.is_cut() {
+            let conns: Vec<Connection> = net.links.lock().unwrap().values().map(|(_, c)| c.clone()).collect();
+            for c in conns {
+                c.close(5u32.into(), b"cut (test)");
+            }
+        }
+    }
 }
 
 fn key_of(b: &[u8]) -> Option<EndpointId> {
@@ -293,7 +311,7 @@ async fn dial_loop(net: Net, peer: EndpointId, addrs: Vec<SocketAddr>, first: bo
         if linked {
             unlinked_since = tokio::time::Instant::now();
         }
-        if !linked && (first || unlinked_since.elapsed() >= SECOND_DIALER_WAIT) {
+        if !linked && !net.hub.is_cut() && (first || unlinked_since.elapsed() >= SECOND_DIALER_WAIT) {
             let addr = EndpointAddr::from_parts(peer, addrs.iter().copied().map(TransportAddr::Ip));
             match net.endpoint.connect(addr, ALPN).await {
                 Ok(conn) => {

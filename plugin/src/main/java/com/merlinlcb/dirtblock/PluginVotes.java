@@ -174,14 +174,123 @@ final class PluginVotes implements Listener {
                 r.setKind("join").setArg(String.join("", java.util.Arrays.copyOfRange(args, 1, n)));
             }
             case "hosts" -> r.setKind("hosts");
+            case "claim" -> {
+                // claim <radius> (a player: around where they stand) | claim <radius> <x> <z> [world] (console)
+                if (n < 2) return false;
+                int radius, x, z;
+                org.bukkit.World w;
+                try {
+                    radius = Integer.parseInt(args[1]);
+                    if (sender instanceof Player p) {
+                        x = p.getLocation().getBlockX();
+                        z = p.getLocation().getBlockZ();
+                        w = p.getWorld();
+                    } else {
+                        if (n < 4) return false;
+                        x = Integer.parseInt(args[2]);
+                        z = Integer.parseInt(args[3]);
+                        w = n > 4 ? Ids.world(args[4]) : Bukkit.getWorlds().getFirst();
+                    }
+                } catch (NumberFormatException e) {
+                    return false;
+                }
+                if (w == null) {
+                    sender.sendMessage("No such world.");
+                    return true;
+                }
+                if (radius < 1 || radius > MAX_RADIUS) {
+                    sender.sendMessage("The radius must be 1 to " + MAX_RADIUS + " blocks.");
+                    return true;
+                }
+                r.setKind("claim").setArg(Ids.dimension(w) + " " + (x - radius) + " " + (z - radius) + " " + (x + radius) + " " + (z + radius));
+                if (voter != null) setPlayer(r, voter);
+            }
+            case "unclaim" -> r.setKind("unclaim");
+            case "areas" -> r.setKind("areas");
+            case "accept", "decline" -> {
+                if (n < 2) return false;
+                r.setKind(sub).setArg(args[1]);
+            }
+            case "homeof" -> {
+                if (n < 2) return false;
+                OfflinePlayer who = findPlayer(args[1]);
+                if (who == null) {
+                    sender.sendMessage("No player called " + args[1] + " has played here.");
+                    return true;
+                }
+                r.setKind("homeof");
+                setPlayer(r, who);
+            }
+            case "testjoin" -> {
+                // Test only: testjoin <uuid> <name>, as if that player had just joined for the first time.
+                if (n < 3 || sender instanceof Player) return false;
+                r.setKind("testjoin").setArg(args[1]).setName(args[2]);
+            }
+            case "testmove" -> {
+                // Test only: testmove <uuid> <name> [home], as if that player had confirmed /reregister.
+                if (n < 3 || sender instanceof Player) return false;
+                UUID u = Ids.parse(args[1]);
+                if (u == null) return false;
+                r.setKind("reregister").setPlayerUuid(Ids.bytes(u)).setPlayerName(args[2]).setArg(n > 3 ? args[3] : "");
+            }
+            case "maintenance" -> r.setKind("maintenance");
+            case "netcut" -> {
+                // Test only (the sync service needs test_hooks = true): cut or restore links to other homes.
+                if (n < 2 || sender instanceof Player) return false;
+                r.setKind("netcut").setFlag(args[1].equalsIgnoreCase("on"));
+            }
             default -> { return false; }
         }
+        send(sender, r);
+        return true;
+    }
+
+    static final int MAX_RADIUS = 128;
+
+    /**
+     * {@code /reregister [home] [confirm]}: move the player's home to this server or the named one.
+     * The first call shows the old and new home; adding "confirm" asks the new home's host.
+     */
+    boolean reregister(CommandSender sender, String[] args) {
+        if (!(sender instanceof Player p)) {
+            sender.sendMessage("Players move their own home; for tests use /dirtblock testmove.");
+            return true;
+        }
+        if (!plugin.link().connected()) {
+            sender.sendMessage("The sync service is not connected; try again when it is.");
+            return true;
+        }
+        boolean confirm = args.length > 0 && args[args.length - 1].equalsIgnoreCase("confirm");
+        int n = confirm ? args.length - 1 : args.length;
+        if (n > 1) return false;
+        Protect protect = plugin.protect();
+        String to = n == 1 ? args[0] : protect.selfHome();
+        String from = protect.homeOf(p.getUniqueId());
+        if (to.equals(from)) {
+            p.sendMessage(Component.text("Your home is " + to + " already.", NamedTextColor.GOLD));
+            return true;
+        }
+        if (!confirm) {
+            String again = "/reregister " + (n == 1 ? args[0] + " " : "") + "confirm";
+            p.sendMessage(Component.text("Your home now: " + (from == null ? "none" : from) + ". New home: " + to + ".", NamedTextColor.GOLD));
+            p.sendMessage(Component.text("You would get into " + to + "'s protected area" + (from == null ? "" : " and lose access to " + from + "'s")
+                    + ". Your inventory, position and builds stay as they are.", NamedTextColor.GOLD));
+            p.sendMessage(Component.text("[Click to confirm: " + again + "]", NamedTextColor.GREEN)
+                    .clickEvent(ClickEvent.runCommand(again)).hoverEvent(HoverEvent.showText(Component.text("Ask " + to + "'s host to take you"))));
+            return true;
+        }
+        PluginRequest.Builder r = PluginRequest.newBuilder().setKind("reregister").setArg(n == 1 ? args[0] : "");
+        setPlayer(r, p);
+        send(sender, r);
+        return true;
+    }
+
+    private void send(CommandSender sender, PluginRequest.Builder r) {
         int id = nextId++;
         askers.put(id, sender);
         if (askers.size() > 200) askers.remove(id - 200);
         r.setRequestId(id);
         plugin.link().send(Envelope.newBuilder().setRequest(r).build(), true);
-        return true;
     }
 
     private static boolean checkVoter(CommandSender sender, OfflinePlayer voter) {

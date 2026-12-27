@@ -84,6 +84,8 @@ cd plugin && ./gradlew build              # plugin/build/libs/dirtblock-0.1.0.ja
    # iroh_port = 40001                         # Fixed UDP port, for a firewall rule
    # direct = ["<key>@203.0.113.5:40001"]      # Known address of a home
    # use_relays = false                        # LAN only
+   # pause_after_secs = 20                     # Silence before checking the internet
+   # internet_check = ["1.1.1.1:443"]          # Addresses that prove the internet works
    ```
 
 3. `dirtblock-sync id` prints this home's public key. For the homes that start the world
@@ -264,6 +266,75 @@ changes stored in 4 ms or less (p95) at 5 homes, at 25 and after the drop-outs; 
 homes arriving in about 50 ms (p95); ticks under 1 ms throughout; all five worlds and all 25 change
 logs identical at the end.
 
+## Maintenance mode
+
+Each home hears from the others every few seconds. If a home hears from none of them for
+`pause_after_secs` (default 20), it checks its own internet by connecting to the addresses in
+`internet_check` (default: four public DNS servers on port 443):
+
+| Other homes        | Own internet | What the home does                                        |
+|--------------------|--------------|-----------------------------------------------------------|
+| at least one heard | any          | plays normally                                            |
+| none               | down         | freezes the world (maintenance mode)                      |
+| none               | working      | plays on (the others are probably down) and warns ops     |
+| all shut down      | any          | plays on alone; a home that stops normally tells the rest |
+
+While frozen, ticks stop, a red bar says the connection is lost, and players can look around and
+chat locally but cannot move, build, fight or use items. New players are turned away with a
+maintenance message. Once a link is back, the home waits until that home has sent everything it
+missed, then unfreezes by itself. `/dirtblock maintenance` shows the state, and so does
+`/dirtblock status`.
+
+A home that stops normally (`Ctrl-C` or `kill`, not `kill -9`) says goodbye to the others first.
+
+### Clocks
+
+Each home tells the others its clock every few seconds. A home whose clock is more than a minute
+off from the middle of the others is told so, and the others name it; with only two homes, both
+hear that one of them is wrong. Copies still match with a wrong clock (every home orders changes
+by the same stamps), but the home with the fast clock wins clashes it should lose. Set every
+host to network time.
+
+`dirtblock-sync blocks c.toml` prints the block count and a digest of the blocks the change log
+settles to; homes holding the same world print the same line (stop the service first).
+
+`test_hooks = true` in `c.toml` enables `/dirtblock netcut on|off` at the console, which cuts
+this home's links to look like a lost connection, and `clock_offset_ms` shifts its clock.
+Leave it off on real homes.
+
+## Player homes and protected areas
+
+The first home a player joins becomes their home. That home records the account UUID, signs the
+record and shares it. If two homes register the same new player during a split, the earlier record
+wins. `/dirtblock homeof <player>` shows a player's home.
+
+**Moving home.** A player types `/reregister` to move to the server they are on, or
+`/reregister <home>` to name another. The game shows the old and new home and asks them to confirm.
+The new home's ops then see the request and answer with `/dirtblock accept <player>` or
+`/dirtblock decline <player>`. The request lasts 30 minutes. The new home must be reachable; the old
+one can be off. Of two moves made during a split, the later one wins.
+
+**Claiming an area.** An op runs `/dirtblock claim <radius>` to claim the square around where they
+stand. The radius is at most 128 blocks and the area covers the full height. From the console, use
+`claim <radius> <x> <z> [world]`. A home has one area, so a new claim replaces the old one.
+A claim that overlaps another home's area is refused. If two overlapping claims are made during a
+split, the earlier one wins. Other commands:
+
+- `/dirtblock unclaim` releases the area.
+- `/dirtblock areas` lists every area and its state.
+- An area is released when its home stops being a host (`/dirtblock unhost`).
+
+**When the owner is out of reach**, each home decides from its own links whether to seal the area;
+no vote is needed. The owner's own server never seals it.
+
+| Time | What happens at the other homes |
+|---|---|
+| At once (link gone, or not yet caught up) | Sealed: players from other homes cannot build, break, open, hit or drop anything inside. Water, lava, fire, growth, pistons, hoppers, dispensers, redstone and explosions stop at the edge. Mobs inside stand still. |
+| After 30 s | Walled as well: red particles show the edge. Walking, flying, pearls, chorus fruit, portals and boarding vehicles into the area are stopped, and anyone inside is moved to the nearest safe spot outside. |
+| Contact back | The homes swap missed changes. Once that home has caught this one up, the area opens. |
+
+Players registered to the area's home are let through as usual, even while their home is down.
+
 ## Not built yet
 
 - A host list, once applied at a home, is not reversed. If votes reach two homes in very different
@@ -291,3 +362,6 @@ logs identical at the end.
 - Shared items don't merge into stacks on the ground.
 - Remote players are not tab-list entries (they are named in its footer).
 - Remote players show only in loaded chunks (near someone at this home).
+- The wall is drawn for each player near it; a player riding a fast vehicle or elytra can clip a
+  corner before the next check moves them out (within a second).
+- A move request (`/reregister <home>`) reaches only a home directly linked to the player's server.
