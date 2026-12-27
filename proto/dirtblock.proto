@@ -141,6 +141,7 @@ message PlayerPose {
   double x = 3; double y = 4; double z = 5;
   float yaw = 6; float pitch = 7; string pose = 8; uint64 tick = 9;
   float head_yaw = 10;
+  string game_mode = 11;   // SURVIVAL, CREATIVE, ADVENTURE, SPECTATOR: mobs leave creative and spectator alone
 }
 message PlayerAction {
   bytes player_id = 1; string action = 2;
@@ -243,6 +244,8 @@ message Envelope {
     MoveAsk move_ask = 21;        // Between sync services: a player asks to move home
     SnapshotAsk snapshot_ask = 22;     // Between sync services: a joining home asks for a world copy
     SnapshotOffer snapshot_offer = 23; // Between sync services: the answer
+    RemoteCommand command = 24;   // Live: an op's command for another home to run
+    CommandReply reply = 25;      // Live: what that command printed, back to the op's home
   }
 }
 
@@ -395,3 +398,14 @@ message SnapshotInfo {
 message SnapshotAsk {}
 message SnapshotOffer { SnapshotInfo info = 1; }   // No info: this host has no copy
 message SnapshotList { repeated SnapshotInfo list = 1; }
+
+// An op at one home runs a command at another (on a player playing there, or with /dirtblock run).
+// The other home runs it only if the sender is an op there too.
+message RemoteCommand {
+  bytes command_id = 1; string target_home = 2; string from_home = 3;
+  bytes sender_id = 4; string sender_name = 5; string command = 6;   // Without the leading slash
+}
+message CommandReply {
+  bytes command_id = 1; string to_home = 2; bytes sender_id = 3; string from_home = 4;
+  repeated string lines = 5; bool refused = 6;
+}

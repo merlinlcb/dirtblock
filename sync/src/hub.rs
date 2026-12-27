@@ -176,7 +176,7 @@ pub fn is_live(env: &Envelope) -> bool {
     matches!(
         env.body,
         Some(Body::Pose(_)) | Some(Body::Action(_)) | Some(Body::Presence(_)) | Some(Body::Check(_)) | Some(Body::Sections(_))
-            | Some(Body::Mobs(_)) | Some(Body::Hit(_))
+            | Some(Body::Mobs(_)) | Some(Body::Hit(_)) | Some(Body::Command(_)) | Some(Body::Reply(_))
     )
 }
 
@@ -444,8 +444,14 @@ impl Hub {
                         return; // not acked: the game sends it again
                     }
                     Self::ack(&mut st, &stamp);
+                    let chat = matches!(c.body, Some(change::Body::Chat(_)));
                     // Under the lock, so a peer's catch-up and this broadcast cannot cross.
                     self.send_peers(None, lane, &env);
+                    // Chat also goes on the live lane, so it never waits behind a burst of block and
+                    // item changes. Whichever copy arrives first is kept; the store skips the other.
+                    if chat {
+                        self.send_peers(None, Lane::Live, &env);
+                    }
                     return;
                 }
                 Some(Body::Have(h)) => {
@@ -620,7 +626,7 @@ impl Hub {
                 Self::send_game(&mut st, &env);
             }
             Some(Body::Pose(_)) | Some(Body::Action(_)) | Some(Body::Check(_)) | Some(Body::Sections(_))
-            | Some(Body::Mobs(_)) | Some(Body::Hit(_)) => {
+            | Some(Body::Mobs(_)) | Some(Body::Hit(_)) | Some(Body::Command(_)) | Some(Body::Reply(_)) => {
                 Self::send_game(&mut st, &env)
             }
             Some(Body::Goodbye(_)) => {

@@ -48,6 +48,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private Runners runners;
     private SharedMobs mobs;
     private Combat combat;
+    private RemoteCommands commands;
     private Machines machines;
     private Snapshots snapshots;
     private volatile boolean reconnected;
@@ -144,6 +145,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         runners = new Runners(this);
         mobs = new SharedMobs(this, runners);
         combat = new Combat(this, runners, mobs);
+        commands = new RemoteCommands(this);
+        getServer().getPluginManager().registerEvents(commands, this);
         machines = new Machines(this, runners);
         getServer().getPluginManager().registerEvents(mobs, this);
         getServer().getPluginManager().registerEvents(combat, this);
@@ -234,6 +237,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         }
         perf.applied(System.nanoTime() - t0, n);
         watcher.tick(Bukkit.getCurrentTick());
+        if (Bukkit.getCurrentTick() % 10 == 0) remote.calm();
         if (Bukkit.getCurrentTick() % 20 == 0) world.tick();
         mobs.tick(Bukkit.getCurrentTick());
         if (Bukkit.getCurrentTick() % 20 == 0) {
@@ -262,6 +266,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             }
             case MOBS -> mobs.receive(env.getMobs());
             case HIT -> combat.receive(env.getHit());
+            case COMMAND -> commands.receive(env.getCommand());
+            case REPLY -> commands.receive(env.getReply());
             case HELLO -> hlc.setHomeId(env.getHello().getHomeId());
             case CHECK -> checker.receive(env.getCheck());
             case SECTIONS -> checker.receive(env.getSections());
@@ -316,7 +322,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private static final List<String> SUBCOMMANDS = List.of(
             "status", "vote", "plugins", "propose", "hosts", "invite", "join", "unhost", "clashes", "restore",
             "check", "nightly", "backup", "rollback", "maintenance", "claim", "unclaim", "areas", "accept",
-            "decline", "homeof", "snapshot", "say", "getblock", "setblock", "drop");
+            "decline", "homeof", "snapshot", "say", "run", "getblock", "setblock", "drop");
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String label, String[] args) {
@@ -344,6 +350,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             case "rollback" -> n == 2 ? List.of("latest") : List.of();
             case "invite", "unhost", "claim", "join" -> console && n >= 3 ? List.of("as") : List.of();
             case "accept", "decline", "homeof" -> n == 2 ? null : List.of();
+            case "run" -> n == 2 ? remote.homes() : List.of();
             default -> List.of();
         };
     }
@@ -538,6 +545,41 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                         .setPlayerId(Ids.bytes(u)).setName(args[2]).setOnline(args[3].equalsIgnoreCase("on"))).build(), true);
                 sender.sendMessage("Sent presence " + args[3] + " for " + args[2]);
             }
+            // Test only: testpose <uuid> <x> <y> <z> <gamemode>, as if that player stood there.
+            case "testpose" -> {
+                if (args.length < 6 || sender instanceof Player) return false;
+                UUID u = Ids.parse(args[1]);
+                if (u == null) return false;
+                link.send(Envelope.newBuilder().setPose(com.merlinlcb.dirtblock.proto.PlayerPose.newBuilder()
+                        .setPlayerId(Ids.bytes(u)).setDimension("minecraft:overworld")
+                        .setX(Double.parseDouble(args[2])).setY(Double.parseDouble(args[3])).setZ(Double.parseDouble(args[4]))
+                        .setPose("STANDING").setGameMode(args[5].toUpperCase())).build(), true);
+                sender.sendMessage("Sent pose for " + args[1]);
+            }
+            // Test only: what each mob is after.
+            case "mobtargets" -> {
+                if (sender instanceof Player) return false;
+                int n = 0;
+                for (org.bukkit.World w : getServer().getWorlds())
+                    for (org.bukkit.entity.Mob m : w.getEntitiesByClass(org.bukkit.entity.Mob.class)) {
+                        n++;
+                        org.bukkit.entity.LivingEntity t = m.getTarget();
+                        UUID who = t == null ? null : remote.playerOf(t);
+                        sender.sendMessage("mobtarget " + m.getType() + " -> " + (t == null ? "none" : who != null ? "mannequin " + who : t.getType()));
+                    }
+                sender.sendMessage("mobtargets " + n);
+            }
+            // Test only: testcmd <uuid> <name> <home> <command...>, as if that player sent it from here.
+            case "testcmd" -> {
+                if (args.length < 5 || sender instanceof Player) return false;
+                UUID u = Ids.parse(args[1]);
+                if (u == null) return false;
+                link.send(Envelope.newBuilder().setCommand(com.merlinlcb.dirtblock.proto.RemoteCommand.newBuilder()
+                        .setCommandId(Ids.bytes(UUID.randomUUID())).setTargetHome(args[3]).setFromHome(hlc.homeId())
+                        .setSenderId(Ids.bytes(u)).setSenderName(args[2])
+                        .setCommand(String.join(" ", java.util.Arrays.copyOfRange(args, 4, args.length)))).build(), true);
+                sender.sendMessage("Sent command to " + args[3]);
+            }
             case "nightly" -> {
                 sender.sendMessage(checker.startSweep());
                 checker.status().forEach(sender::sendMessage);
@@ -596,6 +638,16 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 if (args.length < 4) return false;
                 Block b = Bukkit.getWorlds().getFirst().getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
                 sender.sendMessage("CHEST " + b.getX() + " " + b.getY() + " " + b.getZ() + " " + SharedContainers.dump(b));
+            }
+            case "run" -> {
+                if (!sender.isOp()) {
+                    sender.sendMessage(Component.text("Only ops can run commands at other homes.", net.kyori.adventure.text.format.NamedTextColor.RED));
+                } else if (args.length < 3) {
+                    sender.sendMessage(Component.text("Usage: /dirtblock run <home> <command...>", net.kyori.adventure.text.format.NamedTextColor.GRAY));
+                } else {
+                    String cmd = String.join(" ", java.util.Arrays.copyOfRange(args, 2, args.length));
+                    commands.send(sender, args[1], cmd.startsWith("/") ? cmd.substring(1) : cmd);
+                }
             }
             case "say" -> {
                 String text = String.join(" ", java.util.Arrays.copyOfRange(args, 1, args.length));

@@ -13,6 +13,7 @@ import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Mannequin;
+import org.bukkit.entity.Mob;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Pose;
 import org.bukkit.event.EventHandler;
@@ -88,6 +89,56 @@ final class RemotePlayers implements Listener {
     }
 
     java.util.Collection<Mannequin> mannequins() { return shown.values(); }
+
+    /** Creative and spectator players are left alone by mobs, as they would be at their own home. */
+    private static boolean calm(PlayerPose p) {
+        String g = p.getGameMode();
+        return g.equals("CREATIVE") || g.equals("SPECTATOR");
+    }
+
+    /** Twice a second: mobs chasing a creative player's mannequin give up. Mobs pick targets in ways
+     *  that do not all raise a target event, so this catches what onTarget misses. */
+    void calm() {
+        for (Map.Entry<UUID, Mannequin> s : shown.entrySet()) {
+            Mannequin m = s.getValue();
+            PlayerPose p = lastPose.get(s.getKey());
+            if (p == null || !calm(p) || !m.isValid()) continue;
+            for (Entity e : m.getNearbyEntities(48, 48, 48)) {
+                if (e instanceof Mob mob && m.equals(mob.getTarget())) mob.setTarget(null);
+            }
+        }
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onTarget(org.bukkit.event.entity.EntityTargetLivingEntityEvent e) {
+        UUID id = playerOf(e.getTarget());
+        if (id == null) return;
+        PlayerPose p = lastPose.get(id);
+        if (p != null && calm(p)) e.setCancelled(true);
+    }
+
+    /** A player at another home by name (any case), or null. */
+    UUID byName(String name) {
+        for (Map.Entry<UUID, Info> e : info.entrySet()) if (e.getValue().name.equalsIgnoreCase(name)) return e.getKey();
+        return null;
+    }
+
+    /** Homes that have someone playing right now, for Tab. */
+    List<String> homes() {
+        return info.values().stream().map(i -> i.home).distinct().sorted().toList();
+    }
+
+    String nameOf(UUID id) {
+        Info i = info.get(id);
+        return i == null ? null : i.name;
+    }
+
+    /** Where a player at another home was last seen, or null. */
+    Location where(UUID id) {
+        PlayerPose p = lastPose.get(id);
+        World w = p == null ? null : Ids.world(p.getDimension());
+        return w == null ? null : new Location(w, p.getX(), p.getY(), p.getZ(), p.getHeadYaw(), p.getPitch());
+    }
 
     /** The home this player is playing at right now, if it is another one. Safe off the main thread. */
     String homeOf(UUID id) {
@@ -224,6 +275,12 @@ final class RemotePlayers implements Listener {
         spots.put(id, new Spot(i.home, w, p.getX(), p.getY(), p.getZ()));
         lastPose.put(id, p);
         Mannequin m = shown.get(id);
+        if (p.getGameMode().equals("SPECTATOR")) {
+            // Spectators are invisible and untouchable: show nothing.
+            if (m != null) despawn(id);
+            return;
+        }
+
         if (!w.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) {
             // Nobody here can see that spot; don't load chunks just to show them.
             if (m != null) despawn(id);
@@ -249,6 +306,10 @@ final class RemotePlayers implements Listener {
         } else {
             m.teleport(loc);
         }
+        // Mobs never pick an invulnerable target and drop one that becomes so: creative players are
+        // left alone, as at their own home. (Hits on mannequins go to the player's home anyway.)
+        boolean inv = calm(p);
+        if (m.isInvulnerable() != inv) m.setInvulnerable(inv);
         m.setBodyYaw(p.getYaw());
         Pose pose = parsePose(p.getPose());
         if (m.getPose() != pose) m.setPose(pose, true);

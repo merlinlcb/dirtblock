@@ -388,14 +388,17 @@ final class SharedMobs implements Listener {
     public void onRemove(EntityRemoveEvent e) {
         if (!synced(e.getEntity())) return;
         UUID id = e.getEntity().getUniqueId();
-        dying.remove(id);
+        boolean told = dying.remove(id); // its runner said it died: nothing to tell back
         switch (e.getCause()) {
             case UNLOAD, PLUGIN -> { return; } // still there; or removed by us on another home's word
             default -> {}
         }
         if (isCopy(e.getEntity())) {
             // A player here broke or picked up a copy of a thing: the home running it removes its own.
-            if (thing(e.getEntity()) && !removing && TAKEN.contains(e.getCause())) {
+            // A copy of a mob killed here (/kill, or anything the hit route missed): the home running
+            // it kills its own, or it would only come back with the next update.
+            boolean killed = !thing(e.getEntity()) && !told && e.getCause() == EntityRemoveEvent.Cause.DEATH;
+            if ((killed || thing(e.getEntity())) && !removing && TAKEN.contains(e.getCause())) {
                 gone.computeIfAbsent(e.getEntity().getWorld(), w -> new ArrayList<>()).add(MobGone.newBuilder()
                         .setMobId(Ids.bytes(id)).setTaken(true).build());
                 taken++;
@@ -574,8 +577,13 @@ final class SharedMobs implements Listener {
             Entity e = Bukkit.getEntity(Ids.uuid(g.getMobId()));
             if (e == null || !synced(e)) continue;
             if (g.getTaken()) {
+                if (!thing(e)) {
+                    // Their copy of our mob was killed there: ours dies too (its loot drops here
+                    // and is shared like any other drop).
+                    if (!isCopy(e) && e instanceof LivingEntity le && !le.isDead()) le.setHealth(0);
+                    continue;
+                }
                 // A player there broke or picked up their copy: what it held dropped there.
-                if (!thing(e)) continue;
                 removing = true;
                 try { e.remove(); } finally { removing = false; }
                 continue;

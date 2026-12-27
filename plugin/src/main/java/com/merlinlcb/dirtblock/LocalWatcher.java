@@ -126,6 +126,7 @@ final class LocalWatcher implements Listener {
                     .setX(l.getX()).setY(l.getY()).setZ(l.getZ())
                     .setYaw(p.getBodyYaw()).setHeadYaw(l.getYaw()).setPitch(l.getPitch())
                     .setPose(p.getPose().name())
+                    .setGameMode(p.getGameMode().name())
                     .build();
             PlayerPose prev = lastPose.get(id);
             if (refresh || prev == null || !pose.equals(prev)) {

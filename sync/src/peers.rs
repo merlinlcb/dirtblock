@@ -24,6 +24,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 
+/// Frames waiting for the live lane, about two seconds of poses for a few players.
+const LIVE_QUEUE: usize = 512;
+
 pub const ALPN: &[u8] = b"dirtblock/1";
 pub const PROTOCOL: u32 = 1;
 
@@ -378,6 +381,17 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> 
     let peer_home: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let writer_home = peer_home.clone();
     let hub = net.hub.clone();
+    // The live lane has its own writer, so a reliable write waiting on a slow link never holds up
+    // moves, hits and chat. Its queue is short: when full, a frame is dropped rather than late (the
+    // next pose replaces it). QUIC sends the live stream first when both have data.
+    let _ = live.set_priority(1);
+    let (live_tx, mut live_rx) = tokio::sync::mpsc::channel::<Arc<Vec<u8>>>(LIVE_QUEUE);
+    let live_writer = async move {
+        while let Some(bytes) = live_rx.recv().await {
+            live.write_all(&bytes).await?;
+        }
+        anyhow::Ok(())
+    };
     let writer = async move {
         // Changes wait for the peer's catch-up; anything before it is in the catch-up too.
         let mut caught_up = false;
@@ -421,11 +435,16 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> 
                     }
                 }
             }
-            let stream = match out.lane {
-                Lane::Reliable => &mut reliable,
-                Lane::Live => &mut live,
-            };
-            stream.write_all(&out.bytes).await?;
+            match out.lane {
+                Lane::Reliable => reliable.write_all(&out.bytes).await?,
+                Lane::Live => match live_tx.try_send(out.bytes) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                        tracing::debug!("live lane full: dropped a frame");
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                },
+            }
         }
         anyhow::Ok(())
     };
@@ -480,6 +499,7 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> 
 
     let result = tokio::select! {
         r = writer => r,
+        r = live_writer => r,
         r = files => r,
         r = reader(a) => r,
         r = reader(b) => r,
