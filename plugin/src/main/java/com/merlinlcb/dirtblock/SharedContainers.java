@@ -267,6 +267,18 @@ final class SharedContainers implements Listener {
                         && before[i].getAmount() == moved.getAmount()) fix = i;
             }
             pending.put(k, new Pending(b, before, taker, fix, fix < 0 ? 0 : moved.getAmount()));
+        } else if (moved == null && pending.get(k).fixSlot() >= 0) {
+            // The source of a move earlier this tick now takes items in (a hopper pushes, then
+            // pulls): its slot reads true again, so settle its "before" now. At flush the refilled
+            // slot would count the pulled item as never having left.
+            Pending p = pending.get(k);
+            Inventory inv = inventory(b);
+            if (inv != null && p.fixSlot() < inv.getSize()) {
+                ItemStack cur = inv.getItem(p.fixSlot());
+                int left = cur != null && cur.isSimilar(p.before()[p.fixSlot()]) ? cur.getAmount() : 0;
+                p.before()[p.fixSlot()].setAmount(left + p.fixAmount());
+            }
+            pending.put(k, new Pending(p.block(), p.before(), p.taker(), -1, 0));
         }
         if (!flushScheduled) {
             flushScheduled = true;

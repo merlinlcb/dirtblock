@@ -384,11 +384,13 @@ Players registered to the area's home are let through as usual, even while their
   back, the block stays as it is (any host can propose it again).
 - Clash numbers are per home, and a clash may be logged more than once at one home when the other
   side changed the block several times.
-- The change log grows forever (no snapshots or trimming yet).
+- The change log grows forever (no snapshots or trimming yet; options are in
+  [docs/compaction.md](docs/compaction.md)).
 - A rollback puts back blocks only (not chest contents, sign text or mobs), and skips chunks
   saved in the rare over-size `.mcc` files.
 - Block contents other than items and sign text, such as banner patterns, skull owners and
-  spawner settings. Fluids still flow at every home, and
+  spawner settings. Fluids still flow at every home (chunk checks compare water and lava
+  sources only, not flowing fluid), and
   redstone wiring, repeaters, observers and doors compute at every home (pistons and dispensers
   run only at the chunk's runner).
 - XP orbs exist only at the runner. Item frames, armor stands, boats and minecarts are not shared.

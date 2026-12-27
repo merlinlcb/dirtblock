@@ -606,6 +606,10 @@ final class ChunkChecker {
     /** All kinds of air are air; properties that tick by themselves are dropped. */
     String normalise(String state) {
         if (state.startsWith("minecraft:cave_air") || state.startsWith("minecraft:void_air")) return "minecraft:air";
+        // Flowing water and lava are worked out again at every home from their sources, a tick
+        // or two apart: comparing them would mend fluids in mid-flow. Sources still count.
+        if ((state.startsWith("minecraft:water[level=") || state.startsWith("minecraft:lava[level="))
+                && !state.startsWith("=0]", state.indexOf('='))) return "minecraft:air";
         int open = state.indexOf('[');
         if (open < 0 || ignored.isEmpty()) return state;
         StringBuilder b = new StringBuilder(state.length()).append(state, 0, open);
