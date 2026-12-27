@@ -208,6 +208,7 @@ final class PluginVotes implements Listener {
             }
             case "unclaim" -> r.setKind("unclaim");
             case "areas" -> r.setKind("areas");
+            case "compact" -> r.setKind("compact");
             case "accept", "decline" -> {
                 if (n < 2) return false;
                 r.setKind(sub).setArg(args[1]);
@@ -237,7 +238,7 @@ final class PluginVotes implements Listener {
             case "clash" -> {
                 // restore <n> lost [as <player>], for a long-split clash: propose it for the hosts to vote on.
                 if (!checkVoter(sender, voter)) return true;
-                com.merlinlcb.dirtblock.proto.ClashProposal p = plugin.clashes().proposal(Integer.parseInt(args[1]));
+                com.merlinlcb.dirtblock.proto.ClashProposal p = plugin.clashes().proposal(args[1]);
                 if (p == null) return false;
                 r.setKind("clash").setClash(p);
                 setPlayer(r, voter);
@@ -246,7 +247,7 @@ final class PluginVotes implements Listener {
             case "netcut" -> {
                 // Test only (the sync service needs test_hooks = true): cut or restore links to other homes.
                 if (n < 2 || sender instanceof Player) return false;
-                r.setKind("netcut").setFlag(args[1].equalsIgnoreCase("on"));
+                r.setKind("netcut").setFlag(args[1].equalsIgnoreCase("on")).setArg(n > 2 ? args[2] : "");
             }
             default -> { return false; }
         }

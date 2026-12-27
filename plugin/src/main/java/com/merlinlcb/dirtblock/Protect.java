@@ -329,11 +329,44 @@ final class Protect implements Listener {
     @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)
     public void onMove(PlayerMoveEvent e) {
         if (!e.hasChangedBlock()) return;
-        UUID id = e.getPlayer().getUniqueId();
-        if (walledAt(e.getTo(), id) != null && walledAt(e.getFrom(), id) == null) {
+        Player p = e.getPlayer();
+        if (walledAlong(e.getFrom(), e.getTo(), p.getUniqueId())) {
             e.setTo(e.getFrom().setDirection(e.getTo().getDirection()));
-            e.getPlayer().sendActionBar(Component.text("Walled off until that home is back online.", NamedTextColor.RED));
+            p.setVelocity(new org.bukkit.util.Vector()); // an elytra flight or a knockback does not carry on
+            p.sendActionBar(Component.text("Walled off until that home is back online.", NamedTextColor.RED));
         }
+    }
+
+    /** A rider does not get PlayerMoveEvent: stop the vehicle at the wall and put the rider down outside. */
+    @EventHandler(priority = EventPriority.LOW)
+    public void onVehicleMove(org.bukkit.event.vehicle.VehicleMoveEvent e) {
+        Location from = e.getFrom(), to = e.getTo();
+        if (from.getBlockX() == to.getBlockX() && from.getBlockZ() == to.getBlockZ()) return;
+        org.bukkit.entity.Vehicle v = e.getVehicle();
+        for (org.bukkit.entity.Entity rider : List.copyOf(v.getPassengers())) {
+            if (!(rider instanceof Player p) || !walledAlong(from, to, p.getUniqueId())) continue;
+            v.removePassenger(p); // first: a vehicle with riders cannot be teleported
+            v.setVelocity(new org.bukkit.util.Vector());
+            v.teleport(from);
+            p.teleport(from.clone().setDirection(p.getLocation().getDirection()), PlayerTeleportEvent.TeleportCause.PLUGIN);
+            p.sendActionBar(Component.text("Walled off until that home is back online.", NamedTextColor.RED));
+        }
+    }
+
+    /**
+     * Whether a move from outside a wall ends in it or passes through it: points every half block
+     * along the way are checked, so a fast elytra or minecart cannot hop over a corner.
+     */
+    boolean walledAlong(Location from, Location to, UUID player) {
+        if (walledAt(from, player) != null) return false; // already inside: the push out handles it
+        if (walledAt(to, player) != null) return true;
+        double dx = to.getX() - from.getX(), dz = to.getZ() - from.getZ();
+        int steps = (int) Math.ceil(Math.sqrt(dx * dx + dz * dz) * 2);
+        for (int i = 1; i < steps; i++) {
+            Location l = from.clone().add(dx * i / steps, 0, dz * i / steps);
+            if (walledAt(l, player) != null) return true;
+        }
+        return false;
     }
 
     @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)

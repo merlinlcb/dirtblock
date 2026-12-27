@@ -74,6 +74,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     PlayerSaves saves() { return saves; }
     Dupes dupes() { return dupes; }
     Runners runners() { return runners; }
+    SharedSigns signs() { return signs; }
+    SharedTiles tiles() { return tiles; }
     SharedMobs mobs() { return mobs; }
 
     @Override
@@ -89,7 +91,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                     + "pick any name, and offline player ids differ from real ones. Never use this for real play.");
         }
         debug = getConfig().getBoolean("debug", false);
-        remote = new RemotePlayers();
+        remote = new RemotePlayers(getLogger());
         remote.sweep();
         hlc = new Hlc(getDataFolder().toPath().resolve("stamps.properties"), getLogger());
         stamps = new BlockStamps(this, hlc);
@@ -108,6 +110,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         saves = new PlayerSaves(this, getDataFolder().toPath().resolve("players"));
         items = new SharedItems(this);
         items.loadGone(getDataFolder().toPath().resolve("items-gone.txt"));
+        items.loadTakes(getDataFolder().toPath().resolve("drop-takes.txt"));
+        containers.loadTakes(getDataFolder().toPath().resolve("container-takes.txt"));
         world = new SharedWorld(this, getDataFolder().toPath().resolve("clock.properties"));
         // First, so its LOWEST handlers cancel before anyone else sees the event.
         maintenance = new Maintenance(this);
@@ -147,7 +151,11 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     public void onDisable() {
         if (checker != null) checker.saveNightly();
         if (link != null) {
-            if (containers != null) containers.flush();
+            if (containers != null) {
+                containers.flush();
+                containers.flushTakes();
+            }
+            if (items != null) items.flushTakes();
             if (saves != null) {
                 for (Player p : Bukkit.getOnlinePlayers()) saves.send(p);
             }
@@ -223,6 +231,10 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         if (Bukkit.getCurrentTick() % 10 == 5) checker.tick();
         if (Bukkit.getCurrentTick() % 100 == 50) saves.tick();
         if (Bukkit.getCurrentTick() % 1200 == 600) containers.sweep();
+        if (Bukkit.getCurrentTick() % 20 == 10) {
+            containers.flushTakes();
+            items.flushTakes();
+        }
     }
 
     private void receive(Envelope env) {
@@ -234,7 +246,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             case PRESENCE -> remote.presence(env.getPresence());
             case GOODBYE -> {
                 remote.homeGone(env.getGoodbye().getHomeId());
-                runners.homeGone(env.getGoodbye().getHomeId());
+                mobs.released(runners.homeGone(env.getGoodbye().getHomeId()));
             }
             case MOBS -> mobs.receive(env.getMobs());
             case HIT -> combat.receive(env.getHit());
@@ -447,16 +459,10 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             }
             case "restore" -> {
                 if (args.length < 3 || !(args[2].equals("kept") || args[2].equals("lost"))) {
-                    sender.sendMessage("Usage: /dirtblock restore <clash number> kept|lost");
+                    sender.sendMessage("Usage: /dirtblock restore <clash> kept|lost");
                     return true;
                 }
-                int cid;
-                try {
-                    cid = Integer.parseInt(args[1]);
-                } catch (NumberFormatException e) {
-                    sender.sendMessage("Usage: /dirtblock restore <clash number> kept|lost");
-                    return true;
-                }
+                String cid = args[1];
                 // Both sides of a long split: the hosts vote on putting the losing version back.
                 if (args[2].equals("lost") && clashes.proposal(cid) != null) return votes.command(sender, "clash", args);
                 sender.sendMessage(clashes.restore(cid, args[2].equals("lost")));
@@ -505,13 +511,25 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 Block z = w.getBlockAt(Integer.parseInt(args[4]), Integer.parseInt(args[5]), Integer.parseInt(args[6]));
                 sender.sendMessage(containers.move(a, z, Integer.parseInt(args[7])));
             }
+            // Test helpers: ptake x y z <uuid> <n> (an offline player takes from a container); savecount <uuid> <item>.
+            case "ptake" -> {
+                if (args.length < 6) return false;
+                Block a = Bukkit.getWorlds().getFirst().getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
+                sender.sendMessage(containers.playerTake(a, UUID.fromString(args[4]), Integer.parseInt(args[5])));
+            }
+            case "savecount" -> {
+                if (args.length < 3) return false;
+                org.bukkit.Material mat = org.bukkit.Material.matchMaterial(args[2]);
+                if (mat == null) return false;
+                sender.sendMessage("Save holds " + saves.countInSave(UUID.fromString(args[1]), mat) + " " + mat.getKey().getKey());
+            }
             // Test helper: how many of an item the loaded world holds, in containers and on the ground.
             case "count" -> {
                 if (args.length < 2) return false;
                 org.bukkit.Material mat = org.bukkit.Material.matchMaterial(args[1]);
                 if (mat == null) return false;
                 World w = Bukkit.getWorlds().getFirst();
-                long inBoxes = 0, onGround = 0;
+                long inBoxes = 0, onGround = 0, drops = 0;
                 for (org.bukkit.Chunk ch : w.getLoadedChunks()) {
                     for (org.bukkit.block.BlockState st : ch.getTileEntities(false)) {
                         org.bukkit.inventory.Inventory inv = SharedContainers.inventory(st.getBlock());
@@ -520,9 +538,9 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                     }
                 }
                 for (org.bukkit.entity.Item it : w.getEntitiesByClass(org.bukkit.entity.Item.class)) {
-                    if (it.getItemStack().getType() == mat) onGround += it.getItemStack().getAmount();
+                    if (it.getItemStack().getType() == mat) { onGround += it.getItemStack().getAmount(); drops++; }
                 }
-                sender.sendMessage("COUNT " + mat.getKey().getKey() + " " + (inBoxes + onGround) + " containers=" + inBoxes + " ground=" + onGround);
+                sender.sendMessage("COUNT " + mat.getKey().getKey() + " " + (inBoxes + onGround) + " containers=" + inBoxes + " ground=" + onGround + " drops=" + drops);
             }
             case "chest" -> {
                 if (args.length < 4) return false;
@@ -549,6 +567,17 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                         .forEach(sender::sendMessage);
             }
             case "mobs" -> mobs.list().forEach(sender::sendMessage);
+            case "tabtest" -> sender.sendMessage(remote.tabTest());
+            // Test helper: act as if a player here changed every shared entity of a type.
+            case "touch" -> {
+                int n = 0;
+                for (org.bukkit.World w : Bukkit.getWorlds()) {
+                    for (org.bukkit.entity.Entity e : w.getEntities()) {
+                        if (SharedMobs.synced(e) && e.getType().getKey().getKey().equals(args[1])) { mobs.changed(e); n++; }
+                    }
+                }
+                sender.sendMessage("Touched " + n);
+            }
             case "perf" -> sender.sendMessage(perf.report(link.inbound.size()));
             // Test helper: one hash of every block in a box, to compare homes quickly.
             case "hash" -> {
@@ -577,7 +606,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             }
             case "hit" -> sender.sendMessage(combat.testHit(java.util.UUID.fromString(args[1]), Float.parseFloat(args[2])));
             case "propose", "vote", "plugins", "invite", "join", "unhost", "hosts", "maintenance", "netcut",
-                 "claim", "unclaim", "areas", "accept", "decline", "homeof", "testjoin", "testmove" -> { return votes.command(sender, sub, args); }
+                 "claim", "unclaim", "areas", "accept", "decline", "homeof", "testjoin", "testmove", "compact" -> { return votes.command(sender, sub, args); }
             // Test helper: could this player (uuid, or "none" for the world itself) change this block?
             case "cando" -> {
                 if (args.length < 5) return false;
@@ -585,6 +614,14 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 UUID who = args[1].equals("none") ? null : Ids.parse(args[1]);
                 boolean ok = protect.canChange(who, new org.bukkit.Location(w, Integer.parseInt(args[2]), Integer.parseInt(args[3]), Integer.parseInt(args[4])));
                 sender.sendMessage("CANDO " + (ok ? "yes" : "no"));
+            }
+            case "wallpath" -> { // wallpath <uuid> x1 z1 x2 z2: would a move along this line be stopped at a wall?
+                if (args.length < 6) return false;
+                World w = Bukkit.getWorlds().getFirst();
+                double y = -60;
+                boolean hit = protect.walledAlong(new org.bukkit.Location(w, Double.parseDouble(args[2]), y, Double.parseDouble(args[3])),
+                        new org.bukkit.Location(w, Double.parseDouble(args[4]), y, Double.parseDouble(args[5])), Ids.parse(args[1]));
+                sender.sendMessage("WALLPATH " + (hit ? "yes" : "no"));
             }
             default -> { return false; }
         }
