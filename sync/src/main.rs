@@ -21,6 +21,7 @@ mod peers;
 mod plugins;
 mod snapshot;
 mod store;
+mod update;
 
 #[allow(dead_code)]
 pub mod pb {
@@ -40,11 +41,38 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    update::remember_me();
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "run".into());
     let cfg_path = PathBuf::from(args.next().unwrap_or_else(|| "dirtblock-sync.toml".into()));
 
     match cmd.as_str() {
+        // This program's Dirtblock build (0: not made by the release script).
+        // Started by an update: start the new program and go back if it does not come up.
+        "watch-update" => update::watch_main(std::env::args_os().skip(2)),
+        "build" => {
+            println!("{}", update::build());
+            Ok(())
+        }
+        // Make the release key if there is none, and print its public half (for update::RELEASE_KEY).
+        "release-key" => {
+            println!("{}", update::make_key()?);
+            Ok(())
+        }
+        // Sign a release and hand it to this home's running sync service, which sends it to the others:
+        // release <config> <plugin.jar> <linux program> <windows program> [notes]
+        "release" => {
+            let cfg = config::Config::load(&cfg_path)?;
+            let rest: Vec<String> = args.collect();
+            let [jar, linux, windows] = [0, 1, 2].map(|i| rest.get(i).map(PathBuf::from));
+            let (Some(jar), Some(linux), Some(windows)) = (jar, linux, windows) else {
+                anyhow::bail!("usage: release <config> <plugin.jar> <linux program> <windows program> [notes]");
+            };
+            let notes = rest.get(3).cloned().unwrap_or_default();
+            let b = update::make_release(&cfg.data_dir, cfg.release_key.as_deref(), &jar, &linux, &windows, &notes)?;
+            println!("release {b} handed to the sync service in {}", cfg.data_dir.display());
+            Ok(())
+        }
         // Print this home's permanent address (its public key), creating the key on first use.
         "id" => {
             let cfg = config::Config::load(&cfg_path)?;
@@ -91,7 +119,7 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("loading {}", cfg_path.display()))?;
             run(cfg).await
         }
-        other => anyhow::bail!("unknown command {other:?}; use `run [config]`, `id [config]`, `have [config]` or `blocks [config]`"),
+        other => anyhow::bail!("unknown command {other:?}; use `run [config]`, `id [config]`, `have [config]`, `blocks [config]`, `build`, `release-key` or `release`"),
     }
 }
 
@@ -146,9 +174,18 @@ async fn run(cfg: config::Config) -> Result<()> {
         source,
     );
     installer.verify_current();
-    let hub = hub::Hub::new(cfg.home_id.clone(), store, key.clone(), book, files, installer, cfg.data_dir.clone(), cfg.announce.clone());
+    let release_key = update::trusted_key(cfg.release_key.as_deref());
+    if release_key.is_none() {
+        tracing::warn!("no valid release key: updates are turned off");
+    }
+    let hub = hub::Hub::new(cfg.home_id.clone(), store, key.clone(), book, files, installer, cfg.data_dir.clone(), cfg.announce.clone(), release_key);
     let endpoint = peers::bind(key, &cfg).await?;
-    tracing::info!(home = %cfg.home_id, id = %endpoint.id(), port = cfg.local_port, "sync service up");
+    tracing::info!(home = %cfg.home_id, id = %endpoint.id(), port = cfg.local_port, build = update::build(), "sync service up");
+    // The start script keeps this; after an update the new program writes its own id.
+    let pid_file = std::path::Path::new("dirtblock-sync.pid");
+    if pid_file.exists() {
+        let _ = std::fs::write(pid_file, std::process::id().to_string());
+    }
 
     if cfg.test_hooks {
         hub.enable_test_hooks();
@@ -181,12 +218,34 @@ async fn run(cfg: config::Config) -> Result<()> {
             }
         });
     }
-    let local = tokio::spawn(local::serve(cfg.local_port, hub.clone()));
-    let net = tokio::spawn(peers::run(endpoint.clone(), cfg.clone(), hub.clone()));
+    let (bound_tx, bound) = tokio::sync::oneshot::channel();
+    let mut local = tokio::spawn(local::serve(cfg.local_port, hub.clone(), bound_tx));
+    let mut net = tokio::spawn(peers::run(endpoint.clone(), cfg.clone(), hub.clone()));
+    // Tells a program that started this one for an update that it came up (it waits for this).
+    if tokio::time::timeout(std::time::Duration::from_secs(15), bound).await.is_ok_and(|r| r.is_ok()) {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        if !local.is_finished() {
+            update::mark_up(&cfg.data_dir);
+        }
+    }
 
     tokio::select! {
-        r = local => r??,
-        r = net => r??,
+        r = &mut local => r??,
+        r = &mut net => r??,
+        go = hub.wait_go() => {
+            // Free the ports for the program that comes next, then hand over (never returns).
+            hub.say_goodbye();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), endpoint.close()).await;
+            local.abort();
+            net.abort();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let (data, game) = (cfg.data_dir.clone(), cfg.game_dir.clone());
+            match go {
+                update::Go::Swap { release, jar, program, restart } => update::swap(&data, game.as_deref(), release, jar, program, restart),
+                update::Go::Rollback(why) => update::rollback(&data, game.as_deref(), &why),
+            }
+        }
         _ = stop_signal() => {
             tracing::info!("shutting down");
             hub.say_goodbye();

@@ -61,9 +61,15 @@ impl Store {
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
         // Two services on one log would number different changes the same and split the homes.
-        file.try_lock().map_err(|_| {
-            anyhow::anyhow!("{} is in use by another dirtblock-sync; stop it first", path.display())
-        })?;
+        // After an update or a rollback the program before this one may take a moment to exit.
+        let mut tries = 0;
+        while file.try_lock().is_err() {
+            tries += 1;
+            if tries > 80 {
+                anyhow::bail!("{} is in use by another dirtblock-sync; stop it first", path.display());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
         let base = read_base(&dir.join("changes.base"));
         let mut store = Store { dir: dir.to_path_buf(), file, end: 0, index: HashMap::new(), stamps: HashSet::new(), contiguous: base.clone(), latest: None, base };
 

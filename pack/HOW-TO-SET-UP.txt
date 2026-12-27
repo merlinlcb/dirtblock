@@ -104,6 +104,21 @@ You only need port forwarding (TCP 25565) if people outside your house should pl
 YOUR server. Usually they just play on their own home's server instead.
 
 
+ALREADY RUNNING A HOME? (one time only)
+---------------------------------------
+If your home is already in the world, you don't set it up again. Just swap in the new files:
+1. Type  stop  in the server window. Windows: also close the "Dirtblock sync" window.
+   Linux: also run  kill $(cat dirtblock-sync.pid)  in the server folder.
+2. From this zip, copy these into your server folder, replacing the old ones:
+     plugins/dirtblock-0.1.0.jar
+     dirtblock-sync.exe and start-windows.bat   (Windows)
+     dirtblock-sync and start-linux.sh          (Linux)
+   Don't copy dirtblock-sync.toml, server.properties or server-icon.png: those hold your
+   settings.
+3. Start with the start file as usual.
+From then on, new versions install themselves (see "Updates install themselves" below).
+
+
 EVERYDAY USE
 ------------
 - Start: the same start file every time. The sync program can keep running when the
@@ -111,6 +126,12 @@ EVERYDAY USE
 - Stop the Minecraft server: type  stop  in the server window.
 - Stop everything (Windows): also close the "Dirtblock sync" window.
 - Stop everything (Linux): also run  kill $(cat dirtblock-sync.pid)  (in the server folder)
+- Updates install themselves. When a new Dirtblock comes out your server restarts by itself,
+  right away if nobody is on, otherwise after a 5-minute warning in chat. The homes take
+  turns, so the world never goes down everywhere at once. If an update doesn't work at your
+  home it goes back to the old one by itself and the ops are told.
+  Always start with the start file from this zip: it is what brings the server back after
+  an update.
 - Backups: your server makes its own backup every night at 4:30 AM, in the "backups" folder.
   It keeps the last 7.
 - Useful commands (in game as an op, with a /, or in the server window without one):

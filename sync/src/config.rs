@@ -55,6 +55,9 @@ pub struct Config {
     /// How old a host's newest world copy for joining homes may get before it makes another (0: only on request or invite).
     #[serde(default = "default_snapshot_every")]
     pub snapshot_every_hours: u64,
+    /// The key Dirtblock releases must be signed with, if not the one built in (for your own builds).
+    #[serde(default)]
+    pub release_key: Option<String>,
     /// Test only: accept `netcut` requests, which drop and refuse every link to other homes.
     #[serde(default)]
     pub test_hooks: bool,
@@ -80,7 +83,11 @@ fn default_pause_after() -> u64 {
 }
 
 fn default_internet_check() -> Vec<String> {
-    ["1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443", "208.67.222.222:443"].map(String::from).to_vec()
+    // Public DNS first; then big web hosts (GitHub, Apple, Microsoft), because many home networks
+    // block encrypted DNS and so refuse the first ones even with the internet working.
+    ["1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443", "208.67.222.222:443", "140.82.112.3:443", "17.253.144.10:443", "13.107.42.14:443"]
+        .map(String::from)
+        .to_vec()
 }
 
 fn default_startup_timeout() -> u64 {

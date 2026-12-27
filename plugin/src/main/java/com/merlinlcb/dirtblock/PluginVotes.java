@@ -72,7 +72,7 @@ final class PluginVotes implements Listener {
     }
 
     private void sendReady() {
-        plugin.link().send(Envelope.newBuilder().setRequest(PluginRequest.newBuilder().setKind("ready").setVersion(Bukkit.getMinecraftVersion())).build(), true); // never spooled for a later start
+        plugin.link().send(Envelope.newBuilder().setRequest(PluginRequest.newBuilder().setKind("ready").setVersion(Bukkit.getMinecraftVersion()).setPath(plugin.jarPath())).build(), true); // never spooled for a later start
     }
 
     /** Ask the sync service which votes are open, for tab completion (the answer comes as a notice). */
@@ -89,6 +89,10 @@ final class PluginVotes implements Listener {
     }
 
     void receive(PluginNotice n) {
+        if (n.getRestartInSecs() > 0) {
+            restartForUpdate(n.getRestartInSecs());
+            return;
+        }
         if (n.getOpenAnswer()) {
             openVotes = java.util.List.copyOf(n.getOpenVotesList());
             return;
@@ -385,5 +389,35 @@ final class PluginVotes implements Listener {
             s = s.substring(1, s.length() - 1);
         }
         return s;
+    }
+
+    private boolean restarting;
+
+    /** The sync service has a checked update ready: restart now if nobody is on, else warn and count down. */
+    private void restartForUpdate(int secs) {
+        if (restarting) return;
+        restarting = true;
+        if (Bukkit.getOnlinePlayers().isEmpty()) {
+            plugin.getLogger().info("Dirtblock update ready and nobody is on: restarting now.");
+            Bukkit.getScheduler().runTaskLater(plugin, Bukkit::shutdown, 20L);
+            return;
+        }
+        final int[] left = {secs};
+        warnRestart(left[0]);
+        Bukkit.getScheduler().runTaskTimer(plugin, task -> {
+            left[0]--;
+            if (left[0] <= 0 || Bukkit.getOnlinePlayers().isEmpty()) {
+                task.cancel();
+                Bukkit.broadcast(Component.text("[Dirtblock] Restarting for the update now.", NamedTextColor.GOLD));
+                Bukkit.shutdown();
+                return;
+            }
+            if (left[0] == 60 || left[0] == 10) warnRestart(left[0]);
+        }, 20L, 20L);
+    }
+
+    private static void warnRestart(int secs) {
+        String when = secs >= 60 ? (secs / 60) + (secs >= 120 ? " minutes" : " minute") : secs + " seconds";
+        Bukkit.broadcast(Component.text("[Dirtblock] An update is ready: this server restarts in " + when + ".", NamedTextColor.GOLD));
     }
 }

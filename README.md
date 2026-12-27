@@ -233,6 +233,12 @@ Every home runs the same extra plugins. A plugin goes in or out only by a vote o
   `startup_timeout_secs` (default 300) is how long a start may stay quiet before it counts as
   failed. `skip_plugins = ["Name"]` leaves a plugin out at this home.
 
+## Updates
+
+A signed release of the plugin and the sync program spreads to every home, and the homes update
+themselves one at a time, each waiting for the one ahead to be back and synced: see
+[docs/updates.md](docs/updates.md). `./release.sh "notes"` builds and sends one.
+
 ## Chests, drops and inventories
 
 **Containers.** Chests, barrels, furnaces, hoppers and every other block that holds items are

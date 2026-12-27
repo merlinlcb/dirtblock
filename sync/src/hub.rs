@@ -19,6 +19,7 @@ use crate::plugins::{self, Event, Kind, Registry, Status};
 use crate::land::{self, Land};
 use crate::store::Store;
 use crate::snapshot::{self, Snapshots};
+use crate::update::{self, Go, UpState};
 use crate::pb::{self, change, envelope::Body, Envelope, Stamp};
 use iroh::{EndpointId, PublicKey, SecretKey};
 use std::collections::HashMap;
@@ -78,6 +79,19 @@ struct State {
     snap_asked: Option<std::time::Instant>,
     /// The game server's Minecraft version, from its ready request.
     game_version: String,
+    /// The newest signed release of Dirtblock itself (crate::update).
+    release: Option<pb::Release>,
+    up: UpState,
+    /// Players were warned of a restart for this build, at this time.
+    countdown: Option<(u64, std::time::Instant)>,
+    /// The release whose program was checked, and the checked copy (None: no new program here).
+    staged: Option<(u64, Option<std::path::PathBuf>)>,
+    /// Since when this home waits for its turn at this build.
+    ring_wait: Option<(u64, std::time::Instant)>,
+    /// Handed over to the update; nothing more is started.
+    going: bool,
+    /// Tell the other homes what this one holds and runs at the next tick.
+    report_soon: bool,
 }
 
 /// A home not heard from for this long no longer holds back trimming (the long-split limit:
@@ -115,6 +129,11 @@ pub struct Hub {
     /// Test only: links to these homes alone are cut (`netcut on <home>`).
     cut_keys: Arc<Mutex<std::collections::HashSet<EndpointId>>>,
     test_hooks: Arc<std::sync::atomic::AtomicBool>,
+    /// The key releases must be signed with.
+    release_key: Option<PublicKey>,
+    /// An update to carry out once the network is shut down (main waits on it).
+    go: Arc<Mutex<Option<Go>>>,
+    go_note: Arc<tokio::sync::Notify>,
 }
 
 /// What this home can reach right now, for maintenance mode.
@@ -149,6 +168,8 @@ struct Links {
     clocks: HashMap<String, i64>,
     /// Homes whose area is sealed here, and since when.
     sealed: HashMap<String, std::time::Instant>,
+    /// Each linked home's Dirtblock build, newest failed release, and whether it is updating now.
+    builds: HashMap<String, (u64, u64, bool)>,
 }
 
 pub fn is_live(env: &Envelope) -> bool {
@@ -161,7 +182,7 @@ pub fn is_live(env: &Envelope) -> bool {
 
 impl Hub {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(home_id: String, mut store: Store, key: SecretKey, book: HostBook, files: Arc<Files>, installer: Installer, data_dir: std::path::PathBuf, announce: Vec<String>) -> Self {
+    pub fn new(home_id: String, mut store: Store, key: SecretKey, book: HostBook, files: Arc<Files>, installer: Installer, data_dir: std::path::PathBuf, announce: Vec<String>, release_key: Option<PublicKey>) -> Self {
         let (to_peers, _) = broadcast::channel(4096);
         let mut hlc = Hlc::new(home_id.clone());
         if let Some(latest) = store.latest() {
@@ -171,6 +192,7 @@ impl Hub {
         // Proposals and votes: replayed from the log, so every home works them out the same way.
         let mut registry = Registry::new(book);
         let mut land = Land::default();
+        let mut release: Option<pb::Release> = None;
         let version = registry.host_list_version();
         match store.missing(&HashMap::new(), None, None) {
             Ok(all) => {
@@ -184,6 +206,11 @@ impl Hub {
                         Some(change::Body::Invite(i)) => drop(registry.add_invite(&s, i)),
                         Some(change::Body::Registration(r)) if land::valid_home(&r) => drop(land.add_home(&s, r)),
                         Some(change::Body::Claim(c)) if land::valid_claim(&c) => land.add_claim(&s, c),
+                        Some(change::Body::Release(r)) if update::valid(&r, release_key.as_ref()) => {
+                            if release.as_ref().is_none_or(|o| o.build < r.build) {
+                                release = Some(r);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -219,6 +246,13 @@ impl Hub {
                 snaps: Snapshots::open(&data_dir),
                 snap_asked: None,
                 game_version: String::new(),
+                release,
+                up: UpState::load(&data_dir),
+                countdown: None,
+                staged: None,
+                ring_wait: None,
+                going: false,
+                report_soon: false,
             })),
             home_id,
             key,
@@ -233,6 +267,9 @@ impl Hub {
             cut: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cut_keys: Arc::default(),
             test_hooks: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            release_key,
+            go: Arc::default(),
+            go_note: Arc::default(),
         }
     }
 
@@ -325,10 +362,13 @@ impl Hub {
             let env = Envelope { body: Some(Body::Presence(p.clone())) };
             let _ = tx.send(Arc::new(frame::encode(&env)));
         }
-        if st.paused {
-            let m = pb::Maintenance { on: true, reason: "no contact with other homes, and this home's internet is down".into() };
-            let _ = tx.send(Arc::new(frame::encode(&Envelope { body: Some(Body::Maintenance(m)) })));
-        }
+        // Always say which: a game left frozen by an earlier run of this service unfreezes.
+        let m = if st.paused {
+            pb::Maintenance { on: true, reason: "no contact with other homes, and this home's internet is down".into() }
+        } else {
+            pb::Maintenance { on: false, reason: "in contact".into() }
+        };
+        let _ = tx.send(Arc::new(frame::encode(&Envelope { body: Some(Body::Maintenance(m)) })));
         st.game_clean = false;
         st.game = Some(tx);
         self.send_homes(&mut st);
@@ -359,6 +399,7 @@ impl Hub {
             let wanted = self.wanted(&st);
             let notes = st.installer.game_stopped(clean, || wanted);
             st.notices.extend(notes);
+            self.update_on_stop(&mut st, clean);
             let ids: Vec<_> = st.presence.iter().filter(|(_, (_, l))| *l).map(|(k, _)| k.clone()).collect();
             ids.into_iter().filter_map(|k| st.presence.remove(&k)).map(|(p, _)| p).collect()
         };
@@ -515,6 +556,17 @@ impl Hub {
                         areas_changed = true;
                         vec![]
                     }
+                    Some(change::Body::Release(r)) => {
+                        if !update::valid(r, self.release_key.as_ref()) {
+                            tracing::warn!(home = %peer_home, "dropped a release that is not signed with the release key");
+                            return;
+                        }
+                        if st.release.as_ref().is_none_or(|o| o.build < r.build) {
+                            tracing::info!(build = r.build, "a new Dirtblock release");
+                            st.release = Some(r.clone());
+                        }
+                        vec![]
+                    }
                     _ => vec![],
                 };
                 let skew = st.hlc.observe(stamp);
@@ -541,6 +593,7 @@ impl Hub {
                     self.links.lock().unwrap().clocks.insert(peer_home.to_string(), h.wall_ms - hlc::wall_ms());
                 }
                 st.peer_have.insert(peer_home.to_string(), (h.seen.clone(), hlc::wall_ms()));
+                self.links.lock().unwrap().builds.insert(peer_home.to_string(), (h.build, h.failed_build, h.updating));
                 st.peer_names.insert(peer.as_bytes().to_vec(), peer_home.to_string());
                 if h.report {
                     return; // only what it holds, for trimming
@@ -640,7 +693,15 @@ impl Hub {
     pub fn have(&self) -> pb::Have {
         let st = self.state.lock().unwrap();
         // Joining from a world copy: no catch-up until the copy is in the log's place.
-        pb::Have { seen: st.store.have(), own_after: None, wall_ms: hlc::wall_ms(), report: st.snaps.joining.is_some() }
+        pb::Have {
+            seen: st.store.have(),
+            own_after: None,
+            wall_ms: hlc::wall_ms(),
+            report: st.snaps.joining.is_some(),
+            build: st.up.running(),
+            failed_build: st.up.failed,
+            updating: Self::updating(&st),
+        }
     }
 
     /// Frames to send a peer right after it connects: who is playing here now.
@@ -749,6 +810,7 @@ impl Hub {
             l.theirs.remove(peer_home);
             l.caught_up.remove(peer_home);
             l.clocks.remove(peer_home);
+            l.builds.remove(peer_home);
             l.mine.remove(peer_home)
         };
         if changed {
@@ -1062,12 +1124,15 @@ impl Hub {
                 }
             }
         }
+        if let Some(r) = &st.release {
+            want.extend(update::release_files(r));
+        }
         want.into_iter().filter(|(h, _)| !self.files.has(h)).collect()
     }
 
     pub fn shareable(&self, h: &plugins::Hash) -> bool {
         let st = self.state.lock().unwrap();
-        st.registry.shareable(h) || st.snaps.holds(h)
+        st.registry.shareable(h) || st.snaps.holds(h) || st.release.as_ref().is_some_and(|r| update::release_files(r).iter().any(|(f, _)| f == h))
     }
 
     pub fn file_note(&self, line: String) {
@@ -1084,6 +1149,8 @@ impl Hub {
             st.notices.extend(notes);
         }
         self.watch_snapshot(&mut st);
+        drop(st);
+        self.watch_update();
     }
 
     fn request(&self, st: &mut State, r: pb::PluginRequest) {
@@ -1117,6 +1184,7 @@ impl Hub {
             }
             "ready" => {
                 st.installer.ready();
+                self.update_ready(st, &r.path);
                 if !r.version.is_empty() {
                     st.game_version = r.version.clone();
                 }
@@ -2079,7 +2147,7 @@ impl Hub {
         st.snaps.set_joining(None);
         st.snap_asked = None;
         Self::notify(st, 0, vec![format!("{why}: catching up on the shared world from the change log instead (slower for an old world).")]);
-        let have = pb::Have { seen: st.store.have(), own_after: None, wall_ms: hlc::wall_ms(), report: false };
+        let have = pb::Have { seen: st.store.have(), own_after: None, wall_ms: hlc::wall_ms(), report: false, build: st.up.running(), failed_build: st.up.failed, updating: Self::updating(&st) };
         self.send_peers(None, Lane::Reliable, &Envelope { body: Some(Body::Have(have)) });
     }
 
@@ -2145,7 +2213,7 @@ impl Hub {
         self.send_install(st);
         self.send_homes(st);
         // Now catch up on everything since the copy.
-        let have = pb::Have { seen: st.store.have(), own_after: None, wall_ms: hlc::wall_ms(), report: false };
+        let have = pb::Have { seen: st.store.have(), own_after: None, wall_ms: hlc::wall_ms(), report: false, build: st.up.running(), failed_build: st.up.failed, updating: Self::updating(&st) };
         self.send_peers(None, Lane::Reliable, &Envelope { body: Some(Body::Have(have)) });
         Ok(())
     }
@@ -2161,5 +2229,252 @@ impl Hub {
         covers.remove(&self.home_id);
         let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { install_zip: path.display().to_string(), install_covers: covers, ..Default::default() })) };
         Self::send_game(st, &env);
+    }
+}
+
+// ---- Dirtblock updating itself (crate::update) ----
+
+impl Hub {
+    fn updating(st: &State) -> bool {
+        st.countdown.is_some() || st.up.trial.as_ref().is_some_and(|t| t.restart)
+    }
+
+    /// Wait for an update to carry out (main shuts the network down, then hands over).
+    pub async fn wait_go(&self) -> Go {
+        loop {
+            if let Some(g) = self.go.lock().unwrap().take() {
+                return g;
+            }
+            self.go_note.notified().await;
+        }
+    }
+
+    fn start_go(&self, st: &mut State, g: Go) {
+        st.going = true;
+        *self.go.lock().unwrap() = Some(g);
+        self.go_note.notify_one();
+    }
+
+    fn game_dir(st: &State) -> Option<std::path::PathBuf> {
+        st.installer.game_dir().map(|p| p.to_path_buf())
+    }
+
+    fn release_hold(st: &State) {
+        if let Some(g) = Self::game_dir(st) {
+            let _ = std::fs::remove_file(g.join(update::HOLD_FILE));
+        }
+    }
+
+    /// The game finished starting: an update on trial came up.
+    fn update_ready(&self, st: &mut State, jar: &str) {
+        if !jar.is_empty() {
+            let jar = std::path::PathBuf::from(jar);
+            if st.up.plugin_jar.as_ref() != Some(&jar) {
+                st.up.plugin_jar = Some(jar);
+                st.up.save(&self.data_dir);
+            }
+        }
+        let Some(t) = st.up.trial.take() else { return };
+        st.up.installed = st.up.installed.max(t.build);
+        st.up.save(&self.data_dir);
+        Self::release_hold(st);
+        st.report_soon = true;
+        tracing::info!(build = t.build, "updated: the server started with the new Dirtblock");
+        Self::notify(st, 0, vec![format!("Dirtblock updated to build {}.", t.build)]);
+    }
+
+    /// The game's link closed.
+    fn update_on_stop(&self, st: &mut State, clean: bool) {
+        if st.going {
+            return;
+        }
+        if st.up.trial.is_some() && !clean {
+            self.start_go(st, Go::Rollback("the server stopped before it finished starting".into()));
+            return;
+        }
+        let Some((b, _)) = st.countdown else { return };
+        if !clean {
+            // Crashed during the countdown: try again when it is back.
+            st.countdown = None;
+            Self::release_hold(st);
+            return;
+        }
+        let Some(r) = st.release.clone().filter(|r| r.build == b) else { return };
+        self.swap_now(st, r, true);
+    }
+
+    fn swap_now(&self, st: &mut State, r: pb::Release, restart: bool) {
+        let program = st.staged.as_ref().filter(|s| s.0 == r.build).and_then(|s| s.1.clone());
+        let jar = <plugins::Hash>::try_from(r.plugin_sha256.as_slice()).ok().map(|h| self.files.path(&h));
+        let jar = jar.filter(|src| {
+            let cur = st.up.plugin_jar.as_ref().and_then(|p| crate::files::hash_file(p).ok()).map(|x| x.0);
+            let new = crate::files::hash_file(src).ok().map(|x| x.0);
+            st.up.plugin_jar.is_some() && cur != new
+        });
+        tracing::info!(build = r.build, restart, "updating this home");
+        self.start_go(st, Go::Swap { release: r, jar, program, restart });
+    }
+
+    /// Releases handed in by `dirtblock-sync release`.
+    fn take_inbox(&self) {
+        for (dir, r) in update::inbox(&self.data_dir) {
+            let fail = |why: String| {
+                tracing::error!(dir = %dir.display(), "release not taken: {why}");
+                let _ = std::fs::rename(&dir, dir.with_extension("rejected"));
+            };
+            if !update::valid(&r, self.release_key.as_ref()) {
+                fail("not signed with the release key this build trusts".into());
+                continue;
+            }
+            let mut ok = true;
+            for (name, want) in [("plugin.jar", &r.plugin_sha256), ("linux", &r.linux_sha256), ("windows", &r.windows_sha256)] {
+                match self.files.add(&dir.join(name)) {
+                    Ok((h, _)) if h[..] == want[..] => {}
+                    Ok(_) => { fail(format!("{name} does not match the release")); ok = false; break; }
+                    Err(e) => { fail(format!("{name}: {e:#}")); ok = false; break; }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.release.as_ref().is_none_or(|o| o.build < r.build) {
+                    tracing::info!(build = r.build, "release taken in; it goes out to the other homes");
+                    self.local_change(&mut st, change::Body::Release(r.clone()), vec![]);
+                    st.release = Some(r);
+                } else {
+                    tracing::warn!(build = r.build, "release not taken: a newer or equal one is already out");
+                }
+            }
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                tracing::warn!(dir = %dir.display(), "could not clear the inbox: {e}");
+            }
+        }
+    }
+
+    /// Whether every home ahead of this one in the host list that is linked now has finished this build.
+    fn my_turn(&self, st: &mut State, build: u64) -> bool {
+        let hosts = st.registry.book.current().hosts.clone();
+        let me = self.key.public();
+        let pos = hosts.iter().position(|h| h.public_key == me.as_bytes()).unwrap_or(hosts.len());
+        let mut waiting = Vec::new();
+        {
+            let l = self.links.lock().unwrap();
+            for h in &hosts[..pos] {
+                let name = if h.home_id.is_empty() { st.peer_names.get(&h.public_key).cloned() } else { Some(h.home_id.clone()) };
+                let Some(name) = name else { continue };
+                if !l.mine.contains(&name) {
+                    continue; // off or out of reach: it updates when it is back
+                }
+                match l.builds.get(&name) {
+                    Some((b, failed, busy)) if *failed >= build || (*b >= build && !busy) => {}
+                    _ => waiting.push(name),
+                }
+            }
+        }
+        if waiting.is_empty() {
+            st.ring_wait = None;
+            return true;
+        }
+        let since = match st.ring_wait {
+            Some((b, t)) if b == build => t,
+            _ => {
+                tracing::info!(build, waiting = %waiting.join(", "), "update: waiting for the homes ahead of this one");
+                let now = std::time::Instant::now();
+                st.ring_wait = Some((build, now));
+                now
+            }
+        };
+        if since.elapsed() > update::RING_STALL {
+            tracing::warn!(build, waiting = %waiting.join(", "), "update: the homes ahead have not finished in 30 minutes; going ahead");
+            return true;
+        }
+        false
+    }
+
+    /// Every few seconds: take in new releases, watch an update on trial, and start this home's turn.
+    fn watch_update(&self) {
+        self.take_inbox();
+        let report = std::mem::take(&mut self.state.lock().unwrap().report_soon);
+        if report {
+            self.report_have();
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.going {
+            return;
+        }
+        if let Some(t) = st.up.trial.clone() {
+            // A start that wrote the server log after the update, then went quiet without becoming ready.
+            if st.game.is_none() {
+                let log = Self::game_dir(&st).map(|g| g.join("logs").join("latest.log"));
+                let modified = log.and_then(|l| std::fs::metadata(l).and_then(|m| m.modified()).ok());
+                let modified_ms = modified.and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+                let quiet = hlc::wall_ms() - modified_ms;
+                if modified_ms > t.at_ms && quiet > st.installer.startup_timeout.as_millis() as i64 {
+                    self.start_go(&mut st, Go::Rollback("the server started but never became ready".into()));
+                }
+            }
+            return;
+        }
+        let Some(r) = st.release.clone() else { return };
+        if r.build <= st.up.running() || r.build <= st.up.attempted {
+            return;
+        }
+        if !update::release_files(&r).iter().all(|(h, _)| self.files.has(h)) {
+            return; // still fetching
+        }
+        if let Some((_, since)) = st.countdown {
+            if since.elapsed() < std::time::Duration::from_secs(update::RESTART_IN_SECS as u64 + 300) {
+                return;
+            }
+            tracing::warn!("update: the server did not restart after its countdown; asking again");
+            st.countdown = None;
+        }
+        if !self.my_turn(&mut st, r.build) {
+            return;
+        }
+        if st.up.plugin_jar.is_none() {
+            // An older plugin does not say where its jar is: the usual place.
+            if let Some(j) = Self::game_dir(&st).map(|g| g.join("plugins").join("dirtblock.jar")).filter(|j| j.is_file()) {
+                st.up.plugin_jar = Some(j);
+            }
+        }
+        if st.staged.as_ref().map(|s| s.0) != Some(r.build) {
+            // Check the new program runs before anything stops.
+            let src = update::own_program(&r).map(|h| self.files.path(&h));
+            let current = std::env::current_exe().ok().and_then(|e| crate::files::hash_file(&e).ok()).map(|x| x.0);
+            let src = src.filter(|p| crate::files::hash_file(p).ok().map(|x| x.0) != current);
+            drop(st);
+            let staged = match src {
+                None => Ok(None),
+                Some(p) => update::stage(&self.data_dir, &p, r.build).map(Some),
+            };
+            st = self.state.lock().unwrap();
+            match staged {
+                Ok(p) => st.staged = Some((r.build, p)),
+                Err(e) => {
+                    tracing::error!(build = r.build, "update: the new program failed its check here: {e:#}");
+                    st.up.attempted = st.up.attempted.max(r.build);
+                    st.up.failed = st.up.failed.max(r.build);
+                    st.up.save(&self.data_dir);
+                    st.report_soon = true;
+                    Self::notify(&mut st, 0, vec![format!("Dirtblock build {} did not pass its check here and was skipped: {e:#}", r.build)]);
+                    return;
+                }
+            }
+        }
+        if st.game.is_some() {
+            if let Some(g) = Self::game_dir(&st) {
+                let _ = std::fs::write(g.join(update::HOLD_FILE), b"");
+            }
+            st.countdown = Some((r.build, std::time::Instant::now()));
+            st.report_soon = true;
+            tracing::info!(build = r.build, "update: asking the server to restart");
+            let n = pb::PluginNotice { restart_in_secs: update::RESTART_IN_SECS, ..Default::default() };
+            Self::send_game(&mut st, &Envelope { body: Some(Body::Notice(n)) });
+        } else {
+            self.swap_now(&mut st, r, false);
+        }
     }
 }

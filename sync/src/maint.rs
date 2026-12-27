@@ -8,7 +8,8 @@
 //!
 //! Homes that said goodbye are shut down, not cut off: if every missing host did, the home plays
 //! on without a warning. A frozen home unfreezes once a link is back and that home has sent
-//! everything it had (its CaughtUp), so missed changes land before play resumes.
+//! everything it had (its CaughtUp), so missed changes land before play resumes, or after a
+//! minute of steady contact if that backlog is still coming.
 //!
 //! The same loop compares clocks: each Have carries the sender's clock, and a home whose clock is
 //! more than a minute off from the others is told so (stamps still order changes the same way
@@ -24,6 +25,10 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// With the internet working and nobody reachable, how often to look again.
 const RECHECK: Duration = Duration::from_secs(30);
 
+/// Frozen, linked and hearing from another home that is still sending its backlog: unfreeze anyway
+/// after this long.
+const CATCH_UP_WAIT: Duration = Duration::from_secs(60);
+
 /// Warn when clocks differ by more than this; say "agree again" below half of it.
 const CLOCK_WARN_MS: i64 = crate::hlc::SKEW_WARN_MS;
 /// While a clock stays wrong, how often to say so again.
@@ -36,6 +41,8 @@ pub async fn run(hub: Hub, pause_after: Duration, checks: Vec<String>) {
     let mut next_check = Instant::now();
     let mut clock = ClockWatch::default();
     let mut n: u64 = 0;
+    // While frozen: since when another home has been linked and heard without a break.
+    let mut heard_since: Option<Instant> = None;
     loop {
         tick.tick().await;
         n += 1;
@@ -49,12 +56,20 @@ pub async fn run(hub: Hub, pause_after: Duration, checks: Vec<String>) {
         let c = hub.contact();
         let quiet = Duration::from_millis(c.quiet_ms.max(0) as u64);
         let heard = c.linked > 0 && quiet < pause_after;
+        if !heard {
+            heard_since = None;
+        }
         if c.others == 0 || heard {
             if hub.paused() {
                 if c.others == 0 {
                     hub.set_paused(false, "only host", vec!["This home is the only host now; the world runs again.".into()]);
                 } else if c.caught_up > 0 {
                     hub.set_paused(false, "contact back", vec!["Contact with the other homes is back and missed changes are in; the world runs again.".into()]);
+                } else if heard_since.get_or_insert_with(Instant::now).elapsed() >= CATCH_UP_WAIT {
+                    // A big backlog can take far longer than anyone should wait frozen.
+                    hub.set_paused(false, "contact back, still catching up", vec![
+                        "Contact with the other homes is back; missed changes are still arriving. The world runs again.".into(),
+                    ]);
                 }
                 continue;
             }

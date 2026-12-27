@@ -18,4 +18,18 @@ if ! running; then
   fi
   echo "Dirtblock sync started (its log: dirtblock-sync.log)."
 fi
-java -Xmx4G -jar paper.jar --nogui
+while true; do
+  java -Xmx4G -jar paper.jar --nogui
+  # A Dirtblock update stops the server, swaps the files, then asks for a restart.
+  for i in $(seq 120); do
+    [ -f dirtblock-restart ] && break
+    [ -f dirtblock-updating ] || break
+    sleep 1
+  done
+  if [ -f dirtblock-restart ]; then
+    rm -f dirtblock-restart
+    echo "Restarting for a Dirtblock update."
+    continue
+  fi
+  break
+done

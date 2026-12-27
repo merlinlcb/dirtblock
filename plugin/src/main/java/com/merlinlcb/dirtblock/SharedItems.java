@@ -249,8 +249,12 @@ final class SharedItems implements Listener {
     private void checkLater(Item it) {
         UUID id = idOf(it);
         if (id == null) return;
+        // A hopper tries every few ticks, mostly taking nothing: send only when the stack changed,
+        // or hundreds of drops on one hopper flood every home with updates.
+        int before = it.getItemStack().getAmount();
         Bukkit.getScheduler().runTask(plugin, () -> {
             if (!it.isValid()) return; // Removed: onRemove has sent "gone".
+            if (it.getItemStack().getAmount() == before) return;
             send(ItemMove.newBuilder().setItemId(Ids.bytes(id)).setFrom("ground").setTo("ground")
                     .setItem(ByteString.copyFrom(it.getItemStack().serializeAsBytes())));
         });

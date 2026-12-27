@@ -129,6 +129,7 @@ pub fn kept(c: &Change) -> bool {
             | Some(change::Body::Clash(_))
             | Some(change::Body::Registration(_))
             | Some(change::Body::Player(_))
+            | Some(change::Body::Release(_))
     )
 }
 

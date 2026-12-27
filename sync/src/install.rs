@@ -82,6 +82,10 @@ impl Installer {
         Self { game_dir, source, state_path, state, skip, startup_timeout }
     }
 
+    pub fn game_dir(&self) -> Option<&Path> {
+        self.game_dir.as_deref()
+    }
+
     pub fn enabled(&self) -> bool {
         self.game_dir.is_some()
     }

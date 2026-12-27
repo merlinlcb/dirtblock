@@ -28,7 +28,19 @@ message Change {
     Claim claim = 16;
     ClashProposal clash = 17; // Hosts vote to put back the earlier side of a long-split clash
     SignText sign = 18;       // A sign's words, colour, glow and wax
+    Release release = 19;     // A new Dirtblock build, signed with the release key
   }
+}
+// A new build of Dirtblock itself: the plugin jar and the sync program for Linux and Windows, by
+// SHA-256 and size, signed with the release key (crate::update). Homes fetch the files like
+// plugin files and update one after another, in host-list order.
+message Release {
+  uint64 build = 1;
+  bytes plugin_sha256 = 2; uint64 plugin_size = 3;
+  bytes linux_sha256 = 4; uint64 linux_size = 5;
+  bytes windows_sha256 = 6; uint64 windows_size = 7;
+  int64 made_at_ms = 8; string notes = 9;
+  bytes signature = 10;
 }
 // The day clock: from set_at_ms on, the time is full_time plus one tick per 50 ms of wall time.
 // Sent when it jumps (sleeping, /time) or when a home first joins; the newest set_at_ms wins.
@@ -115,6 +127,9 @@ message Have {
   map<string, uint64> seen = 1; Stamp own_after = 2;
   int64 wall_ms = 3;           // The sender's clock, for skew warnings
   bool report = 4;             // Only says what the sender holds, for trimming the log: no catch-up wanted
+  uint64 build = 5;            // The sender's Dirtblock build (0: a build made outside a release)
+  uint64 failed_build = 6;     // The newest release that failed at the sender and was rolled back
+  bool updating = 7;           // The sender is in the middle of an update: the next home waits
 }
 // Sync service to its game server: this change is saved in the log; the game can forget it.
 message Ack { int64 time_ms = 1; uint32 counter = 2; }
@@ -332,6 +347,7 @@ message PluginNotice {
   map<string, uint64> install_covers = 6; // What that copy holds from each home: its applied.properties
   repeated string open_votes = 7;     // Answer to "open": each open vote as "<short id> <what it is>", for tab completion
   bool open_answer = 8;              // This notice answers "open" (open_votes may be empty)
+  uint32 restart_in_secs = 9;        // An update is ready: restart now if nobody is on, else warn and restart after this long
 }
 
 // Mobs (and other shared entities) in the chunks one home runs. The home of the nearest player
