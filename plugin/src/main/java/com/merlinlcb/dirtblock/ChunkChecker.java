@@ -3,6 +3,7 @@ package com.merlinlcb.dirtblock;
 import com.merlinlcb.dirtblock.proto.BlockStamp;
 import com.merlinlcb.dirtblock.proto.ChunkCheck;
 import com.merlinlcb.dirtblock.proto.ChunkSections;
+import com.merlinlcb.dirtblock.proto.ContainerState;
 import com.merlinlcb.dirtblock.proto.Envelope;
 import com.merlinlcb.dirtblock.proto.Section;
 import com.merlinlcb.dirtblock.proto.Stamp;
@@ -56,6 +57,20 @@ final class ChunkChecker {
 
     record ChunkKey(World world, int x, int z) {}
 
+    /** Containers changed by a player this recently are left out: the change may still be on its way. */
+    private static final long CONTAINER_SETTLE_MS = 15_000;
+    private static final Set<org.bukkit.Material> MACHINES = java.util.EnumSet.of(
+            org.bukkit.Material.HOPPER, org.bukkit.Material.DROPPER, org.bukkit.Material.DISPENSER,
+            org.bukkit.Material.CRAFTER, org.bukkit.Material.FURNACE, org.bukkit.Material.BLAST_FURNACE,
+            org.bukkit.Material.SMOKER, org.bukkit.Material.BREWING_STAND);
+    private static final org.bukkit.block.BlockFace[] SIDES = {
+            org.bukkit.block.BlockFace.UP, org.bukkit.block.BlockFace.DOWN, org.bukkit.block.BlockFace.NORTH,
+            org.bukkit.block.BlockFace.SOUTH, org.bukkit.block.BlockFace.EAST, org.bukkit.block.BlockFace.WEST};
+
+    /** A container's contents and the stamp of the last player change to them. */
+    record Held(int index, ByteString items, Stamp stamp, String seen) {}
+    long containersMended;
+
     ChunkChecker(DirtblockPlugin plugin, Path dir) {
         this.plugin = plugin;
         this.logFile = dir.resolve("repairs.log");
@@ -69,6 +84,13 @@ final class ChunkChecker {
         ChunkKey k = new ChunkKey(b.getWorld(), b.getX() >> 4, b.getZ() >> 4);
         dirty.remove(k);
         dirty.put(k, System.currentTimeMillis());
+    }
+
+    /** A container here changed: check its chunk once the change has settled at every home. */
+    void containerChanged(Block b) {
+        ChunkKey k = new ChunkKey(b.getWorld(), b.getX() >> 4, b.getZ() >> 4);
+        dirty.remove(k);
+        dirty.put(k, System.currentTimeMillis() + CONTAINER_SETTLE_MS + 1000 - settleMs);
     }
 
     /** Called every few ticks: send one check. */
@@ -123,11 +145,13 @@ final class ChunkChecker {
         if (!k.world.isChunkLoaded(k.x, k.z) && !(load && k.world.isChunkGenerated(k.x, k.z))) return;
         Chunk c = k.world.getChunkAt(k.x, k.z);
         ChunkSnapshot snap = c.getChunkSnapshot(false, false, false);
+        List<Held> held = held(c);
         int minSection = k.world.getMinHeight() >> 4, maxSection = k.world.getMaxHeight() >> 4;
         String home = plugin.hlc().homeId();
         async(() -> {
             ChunkCheck.Builder cc = ChunkCheck.newBuilder().setHomeId(home)
-                    .setDimension(Ids.dimension(k.world)).setX(k.x).setZ(k.z).setMinSection(minSection);
+                    .setDimension(Ids.dimension(k.world)).setX(k.x).setZ(k.z).setMinSection(minSection)
+                    .setContainers(hashHeld(held));
             for (int s = minSection; s < maxSection; s++) cc.addHashes(hash(snap, s));
             plugin.link().send(Envelope.newBuilder().setCheck(cc).build(), true);
             checksSent++;
@@ -152,6 +176,7 @@ final class ChunkChecker {
     private void answer(Chunk c, ChunkCheck cc, String me) {
         ChunkSnapshot snap = c.getChunkSnapshot(false, false, false);
         Map<Integer, BlockStamps.Rec> stamps = plugin.stamps().all(c);
+        List<Held> held = held(c);
         int minSection = c.getWorld().getMinHeight() >> 4, maxSection = c.getWorld().getMaxHeight() >> 4;
         async(() -> {
             List<Integer> differ = new ArrayList<>();
@@ -160,9 +185,11 @@ final class ChunkChecker {
                 long theirs = i >= 0 && i < cc.getHashesCount() ? cc.getHashes(i) : 0;
                 if (hash(snap, s) != theirs) differ.add(s);
             }
-            if (differ.isEmpty()) return;
+            boolean containersDiffer = hashHeld(held) != cc.getContainers();
+            if (differ.isEmpty() && !containersDiffer) return;
             sectionsDiffered += differ.size();
-            ChunkSections out = sections(snap, stamps, differ, me, cc.getHomeId(), cc.getDimension(), cc.getX(), cc.getZ(), false);
+            ChunkSections out = sections(snap, stamps, differ, me, cc.getHomeId(), cc.getDimension(), cc.getX(), cc.getZ(), false,
+                    containersDiffer ? held : List.of());
             plugin.link().send(Envelope.newBuilder().setSections(out).build(), true);
         });
     }
@@ -180,6 +207,14 @@ final class ChunkChecker {
             ys.add(sec.getY());
             mended += mend(c, cs, sec, me);
         }
+        int boxes = cs.getContainersCount() > 0 ? mendContainers(c, cs, me) : 0;
+        if (boxes > 0) {
+            containersMended += boxes;
+            String msg = "Mended " + boxes + " container(s) in chunk " + cs.getX() + "," + cs.getZ() + " to match " + cs.getHomeId();
+            plugin.getLogger().info(msg);
+            recent.addFirst(msg);
+            while (recent.size() > 10) recent.removeLast();
+        }
         if (mended > 0) {
             blocksMended += mended;
             String msg = "Mended " + mended + " block(s) in chunk " + cs.getX() + "," + cs.getZ() + " ("
@@ -191,8 +226,9 @@ final class ChunkChecker {
         if (cs.getReply()) return;
         ChunkSnapshot snap = c.getChunkSnapshot(false, false, false);
         Map<Integer, BlockStamps.Rec> stamps = plugin.stamps().all(c);
+        List<Held> held = cs.getContainersCount() > 0 ? held(c) : List.of();
         async(() -> {
-            ChunkSections out = sections(snap, stamps, ys, me, cs.getHomeId(), cs.getDimension(), cs.getX(), cs.getZ(), true);
+            ChunkSections out = sections(snap, stamps, ys, me, cs.getHomeId(), cs.getDimension(), cs.getX(), cs.getZ(), true, held);
             plugin.link().send(Envelope.newBuilder().setSections(out).build(), true);
         });
     }
@@ -229,12 +265,118 @@ final class ChunkChecker {
             } catch (IllegalArgumentException e) {
                 continue;
             }
-            b.setBlockData(data, false);
+            SharedContainers.setQuietly(b, data);
             if (theirs != null) plugin.stamps().put(b, new BlockStamps.Rec(theirs, null, List.of()));
             log(b, mine, palette.get(p), ours, theirs, cs.getHomeId());
             n++;
         }
         return n;
+    }
+
+    // ---- containers ------------------------------------------------------------------------
+
+    private static int index(Block b) {
+        return (b.getY() << 8) | ((b.getZ() & 15) << 4) | (b.getX() & 15);
+    }
+
+    /** The chunk's containers that no player changed lately, by index. Main thread. */
+    private List<Held> held(Chunk c) {
+        long cutoff = System.currentTimeMillis() - CONTAINER_SETTLE_MS;
+        List<Held> out = new ArrayList<>();
+        for (org.bukkit.block.BlockState st : c.getTileEntities(false)) {
+            Block b = st.getBlock();
+            org.bukkit.inventory.Inventory inv = SharedContainers.inventory(b);
+            if (inv == null) continue;
+            BlockStamps.Rec r = plugin.containers().stamps().get(b);
+            Stamp s = r == null ? null : r.stamp();
+            if (s != null && s.getTimeMs() > cutoff) continue;
+            out.add(new Held(index(b), ByteString.copyFrom(org.bukkit.inventory.ItemStack.serializeItemsAsBytes(inv.getContents())), s, plugin.containers().seenRaw(b)));
+        }
+        out.sort(java.util.Comparator.comparingInt(Held::index));
+        return out;
+    }
+
+    private static long hashHeld(List<Held> held) {
+        if (held.isEmpty()) return 0;
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            for (Held h : held) {
+                md.update(Integer.toString(h.index()).getBytes(StandardCharsets.UTF_8));
+                md.update((byte) 0);
+                md.update(fmt(h.stamp()).getBytes(StandardCharsets.UTF_8));
+                md.update((byte) 0);
+                md.update(h.items().toByteArray());
+                md.update((byte) 0);
+            }
+            byte[] d = md.digest();
+            long v = 0;
+            for (int i = 0; i < 8; i++) v = (v << 8) | (d[i] & 0xff);
+            return v == 0 ? 1 : v;
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Next to a hopper or other machine, contents move by themselves at every home. */
+    private static boolean nearMachine(Block b) {
+        if (MACHINES.contains(b.getType())) return true;
+        for (org.bukkit.block.BlockFace f : SIDES) if (MACHINES.contains(b.getRelative(f).getType())) return true;
+        return false;
+    }
+
+    /**
+     * Another home's container contents: keep the ones with the later stamp. Equal stamps with
+     * different contents (two changes landed in different slots) go to the home whose id sorts
+     * first, except next to machines, whose contents drift by themselves.
+     */
+    private int mendContainers(Chunk c, ChunkSections cs, String me) {
+        long cutoff = System.currentTimeMillis() - CONTAINER_SETTLE_MS;
+        boolean theyWinTies = cs.getHomeId().compareTo(me) < 0;
+        int n = 0;
+        for (ContainerState t : cs.getContainersList()) {
+            int idx = t.getIndex();
+            Block b = c.getBlock(idx & 15, idx >> 8, (idx >> 4) & 15);
+            org.bukkit.inventory.Inventory inv = SharedContainers.inventory(b);
+            if (inv == null) continue;
+            Stamp theirs = t.getTimeMs() == 0 ? null : Stamp.newBuilder().setTimeMs(t.getTimeMs()).setCounter(t.getCounter())
+                    .setHomeId(t.getHome() < cs.getHomesCount() ? cs.getHomes(t.getHome()) : "").build();
+            if (theirs != null && theirs.getTimeMs() > cutoff) continue;
+            BlockStamps.Rec r = plugin.containers().stamps().get(b);
+            Stamp ours = r == null ? null : r.stamp();
+            if (ours != null && ours.getTimeMs() > cutoff) continue; // changed lately here
+            ByteString mine = ByteString.copyFrom(org.bukkit.inventory.ItemStack.serializeItemsAsBytes(inv.getContents()));
+            int cmp = compare(theirs, ours);
+            if (mine.equals(t.getItems())) {
+                if (cmp > 0) plugin.containers().stamps().put(b, new BlockStamps.Rec(theirs, null, List.of()));
+                continue;
+            }
+            if (!(cmp > 0 || (cmp == 0 && theyWinTies && !nearMachine(b)))) continue;
+            plugin.containers().sendPending(b);
+            String was = SharedContainers.dump(b);
+            org.bukkit.inventory.ItemStack[] items = org.bukkit.inventory.ItemStack.deserializeItemsFromBytes(t.getItems().toByteArray());
+            Map<String, Integer> before = tally(inv.getContents());
+            inv.setContents(java.util.Arrays.copyOf(items, inv.getSize()));
+            plugin.containers().setSeenRaw(b, t.getSeen()); // what the copied contents hold
+            // Copying another home's contents can make or lose items: write any difference down.
+            Map<String, Integer> after = tally(inv.getContents());
+            java.util.Set<String> kinds = new java.util.TreeSet<>(before.keySet());
+            kinds.addAll(after.keySet());
+            for (String kind : kinds) {
+                int d = after.getOrDefault(kind, 0) - before.getOrDefault(kind, 0);
+                if (d != 0) plugin.dupes().log(d > 0 ? "kept" : "lost", Math.abs(d), kind, SharedContainers.where(b),
+                        "repair", "contents copied from " + cs.getHomeId() + " after the copies differed");
+            }
+            if (theirs != null) plugin.containers().stamps().put(b, new BlockStamps.Rec(theirs, null, List.of()));
+            log(b, "items[" + was + "]", "items[" + SharedContainers.dump(b) + "]", ours, theirs, cs.getHomeId());
+            n++;
+        }
+        return n;
+    }
+
+    private static Map<String, Integer> tally(org.bukkit.inventory.ItemStack[] items) {
+        Map<String, Integer> m = new HashMap<>();
+        for (org.bukkit.inventory.ItemStack i : items) if (i != null && !i.getType().isAir()) m.merge(SharedContainers.name(i), i.getAmount(), Integer::sum);
+        return m;
     }
 
     private static int compare(Stamp a, Stamp b) {
@@ -254,14 +396,14 @@ final class ChunkChecker {
         }
     }
 
-    private static String fmt(Stamp s) {
+    static String fmt(Stamp s) {
         return s == null ? "-" : s.getTimeMs() + "." + s.getCounter() + "@" + s.getHomeId();
     }
 
     List<String> status() {
         List<String> out = new ArrayList<>();
         out.add("Chunk checks sent: " + checksSent + ", sections that differed: " + sectionsDiffered
-                + ", blocks mended here: " + blocksMended);
+                + ", blocks mended here: " + blocksMended + ", containers mended here: " + containersMended);
         out.addAll(recent);
         return out;
     }
@@ -269,10 +411,24 @@ final class ChunkChecker {
     // ---- hashing and encoding (off the main thread) --------------------------------------
 
     private ChunkSections sections(ChunkSnapshot snap, Map<Integer, BlockStamps.Rec> stamps, List<Integer> ys,
-                                   String me, String to, String dim, int cx, int cz, boolean reply) {
+                                   String me, String to, String dim, int cx, int cz, boolean reply, List<Held> held) {
         ChunkSections.Builder out = ChunkSections.newBuilder().setHomeId(me).setToHome(to)
                 .setDimension(dim).setX(cx).setZ(cz).setReply(reply);
         Map<String, Integer> homes = new HashMap<>();
+        for (Held h : held) {
+            ContainerState.Builder st = ContainerState.newBuilder().setIndex(h.index()).setItems(h.items()).setSeen(h.seen());
+            if (h.stamp() != null) {
+                String hid = h.stamp().getHomeId().isEmpty() ? me : h.stamp().getHomeId();
+                Integer hi = homes.get(hid);
+                if (hi == null) {
+                    hi = homes.size();
+                    homes.put(hid, hi);
+                    out.addHomes(hid);
+                }
+                st.setTimeMs(h.stamp().getTimeMs()).setCounter(h.stamp().getCounter()).setHome(hi);
+            }
+            out.addContainers(st);
+        }
         for (int s : ys) {
             Section.Builder sec = Section.newBuilder().setY(s);
             Map<String, Integer> pal = new LinkedHashMap<>();

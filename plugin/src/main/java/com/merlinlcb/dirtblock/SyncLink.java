@@ -12,6 +12,8 @@ import java.nio.file.Path;
 import java.util.function.Supplier;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -34,8 +36,15 @@ final class SyncLink {
     private final Runnable onConnect;
     private final Supplier<Envelope> greeting;
     private final Path spool;
-    private record Frame(byte[] bytes, boolean live) {}
+    /** A queued frame; key is the stamp of the change it carries, or null. */
+    private record Frame(byte[] bytes, boolean live, Long key) {}
     private final BlockingQueue<Frame> outbound = new LinkedBlockingQueue<>();
+    /** Changes written to the sync service that it has not yet said it saved: sent again on reconnect. */
+    private final java.util.concurrent.ConcurrentSkipListMap<Long, Frame> unacked = new java.util.concurrent.ConcurrentSkipListMap<>();
+
+    private static Long key(long timeMs, int counter) {
+        return (timeMs << 16) | (counter & 0xffff);
+    }
     /** Stamps changes that were sent without one. */
     volatile Hlc stamper;
     final Queue<Envelope> inbound = new ConcurrentLinkedQueue<>();
@@ -69,13 +78,26 @@ final class SyncLink {
             log.warning("Sync queue full; dropping a frame. Is dirtblock-sync running?");
             return;
         }
-        outbound.add(new Frame(env.toByteArray(), live));
+        Long k = env.hasChange() && env.getChange().hasStamp()
+                ? key(env.getChange().getStamp().getTimeMs(), env.getChange().getStamp().getCounter()) : null;
+        outbound.add(new Frame(env.toByteArray(), live, k));
+    }
+
+    /** Changes waiting for the sync service to save them. */
+    int unsaved() {
+        return unacked.size() + (int) outbound.stream().filter(f -> f.key() != null).count();
     }
 
     /** Changes that never reached the sync service: keep them for the next start. */
     private void saveSpool() {
         int n = 0;
         try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(spool)))) {
+            for (Frame f : unacked.values()) {
+                out.writeInt(f.bytes().length);
+                out.write(f.bytes());
+                n++;
+            }
+            unacked.clear();
             Frame f;
             while ((f = outbound.poll()) != null) {
                 if (f.live()) continue;
@@ -104,7 +126,10 @@ final class SyncLink {
                 if (len < 0 || len > MAX_FRAME) throw new IOException("bad frame length " + len);
                 byte[] buf = new byte[len];
                 in.readFully(buf);
-                outbound.add(new Frame(buf, false));
+                Envelope env = Envelope.parseFrom(buf);
+                Long k = env.hasChange() && env.getChange().hasStamp()
+                        ? key(env.getChange().getStamp().getTimeMs(), env.getChange().getStamp().getCounter()) : null;
+                outbound.add(new Frame(buf, false, k));
                 n++;
             }
             Files.delete(spool);
@@ -134,7 +159,7 @@ final class SyncLink {
     /** Wait up to the given time for queued frames to go out (used at shutdown). */
     void flush(long millis) {
         long end = System.currentTimeMillis() + millis;
-        while (!outbound.isEmpty() && connected && System.currentTimeMillis() < end) {
+        while ((!outbound.isEmpty() || !unacked.isEmpty()) && connected && System.currentTimeMillis() < end) {
             try { Thread.sleep(10); } catch (InterruptedException e) { return; }
         }
     }
@@ -151,6 +176,16 @@ final class SyncLink {
                 first.write(have);
                 first.flush();
                 socket = s;
+                // What the last link took but never confirmed goes first, in stamp order.
+                if (!unacked.isEmpty()) {
+                    List<Frame> again = new ArrayList<>(unacked.values());
+                    unacked.clear();
+                    List<Frame> rest = new ArrayList<>();
+                    outbound.drainTo(rest);
+                    outbound.addAll(again);
+                    outbound.addAll(rest);
+                    log.info("Sending " + again.size() + " change(s) again that the sync service had not confirmed");
+                }
                 connected = true;
                 warned = false;
                 log.info("Connected to dirtblock-sync on port " + port);
@@ -185,9 +220,10 @@ final class SyncLink {
                 return;
             }
             if (frame == null) continue;
-            // Write everything already queued, then flush once. A frame taken off the queue but
-            // not written (the link broke) is lost; the next catch-up does not cover our own changes.
+            // Write everything already queued, then flush once. Changes stay in unacked until the
+            // sync service confirms it saved them, so a broken link loses none.
             do {
+                if (frame.key() != null && !frame.live()) unacked.put(frame.key(), frame);
                 out.writeInt(frame.bytes().length);
                 out.write(frame.bytes());
             } while ((frame = outbound.poll()) != null);
@@ -203,7 +239,12 @@ final class SyncLink {
                 if (len < 0 || len > MAX_FRAME) throw new IOException("bad frame length " + len);
                 byte[] buf = new byte[len];
                 in.readFully(buf);
-                inbound.add(Envelope.parseFrom(buf));
+                Envelope env = Envelope.parseFrom(buf);
+                if (env.hasAck()) {
+                    unacked.remove(key(env.getAck().getTimeMs(), env.getAck().getCounter()));
+                    continue;
+                }
+                inbound.add(env);
             }
         } catch (IOException e) {
             try { s.close(); } catch (IOException ignored) {}

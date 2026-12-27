@@ -25,6 +25,13 @@ final class Applied {
     private final Logger log;
     private final Map<String, Long> upTo = new HashMap<>();
     private final Map<String, TreeSet<Long>> above = new HashMap<>();
+    /** This home's own changes after this stamp are not in the saved world (set at each save). */
+    private com.merlinlcb.dirtblock.proto.Stamp ownAfter;
+    private boolean askedOwn;
+
+    synchronized void ownSavedUpTo(com.merlinlcb.dirtblock.proto.Stamp s) {
+        ownAfter = s;
+    }
 
     Applied(Path file, Logger log) {
         this.file = file;
@@ -44,7 +51,12 @@ final class Applied {
     }
 
     synchronized Have have() {
-        return Have.newBuilder().putAllSeen(upTo).build();
+        Have.Builder h = Have.newBuilder().putAllSeen(upTo);
+        // Only on the first link after starting: later links (the sync service restarted) find
+        // this server's own changes still in its world.
+        if (ownAfter != null && !askedOwn) h.setOwnAfter(ownAfter);
+        askedOwn = true;
+        return h.build();
     }
 
     private void load() {
@@ -52,18 +64,48 @@ final class Applied {
         Properties p = new Properties();
         try (Reader r = Files.newBufferedReader(file)) {
             p.load(r);
-            for (String home : p.stringPropertyNames()) upTo.put(home, Long.parseLong(p.getProperty(home)));
+            for (String home : p.stringPropertyNames()) {
+                if (home.equals("@own")) {
+                    String[] f = p.getProperty(home).split(":");
+                    ownAfter = com.merlinlcb.dirtblock.proto.Stamp.newBuilder()
+                            .setTimeMs(Long.parseLong(f[0])).setCounter(Integer.parseInt(f[1])).build();
+                } else {
+                    upTo.put(home, Long.parseLong(p.getProperty(home)));
+                }
+            }
         } catch (IOException | NumberFormatException e) {
             log.warning("Could not read " + file + " (" + e + "); the sync service will replay everything");
             upTo.clear();
         }
     }
 
-    void save() {
+    /** What the last save recorded: written at the next one. */
+    private Properties previous;
+
+    private synchronized Properties snapshot() {
         Properties p = new Properties();
-        synchronized (this) {
-            upTo.forEach((home, seq) -> p.setProperty(home, Long.toString(seq)));
-        }
+        upTo.forEach((home, seq) -> p.setProperty(home, Long.toString(seq)));
+        if (ownAfter != null) p.setProperty("@own", ownAfter.getTimeMs() + ":" + ownAfter.getCounter());
+        return p;
+    }
+
+    /**
+     * At a world save. Chunks are written in the background after the save starts, and a crash
+     * can stop them, so this writes what was applied as of the save before (each container
+     * records what it holds and skips a change that arrives again).
+     */
+    void checkpoint() {
+        Properties now = snapshot();
+        if (previous != null) write(previous);
+        previous = now;
+    }
+
+    /** At shutdown, when the whole world is saved after the plugins stop. */
+    void save() {
+        write(snapshot());
+    }
+
+    private void write(Properties p) {
         try {
             Files.createDirectories(file.getParent());
             Path tmp = file.resolveSibling(file.getFileName() + ".tmp");

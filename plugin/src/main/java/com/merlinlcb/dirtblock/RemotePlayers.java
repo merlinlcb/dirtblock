@@ -36,8 +36,25 @@ final class RemotePlayers implements Listener {
 
     private record Info(String name, String home, String skinValue, String skinSignature) {}
 
-    private final Map<UUID, Info> info = new HashMap<>();
+    /** Read off the main thread too (a login is checked before the player joins). */
+    private final Map<UUID, Info> info = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<UUID, Mannequin> shown = new HashMap<>();
+
+    /** The home this player is playing at right now, if it is another one. Safe off the main thread. */
+    String homeOf(UUID id) {
+        Info i = info.get(id);
+        return i == null ? null : i.home;
+    }
+
+    /** One account plays at one home at a time: their home controls their position and inventory. */
+    @EventHandler
+    public void onPreLogin(org.bukkit.event.player.AsyncPlayerPreLoginEvent e) {
+        String home = homeOf(e.getUniqueId());
+        if (home != null) {
+            e.disallow(org.bukkit.event.player.AsyncPlayerPreLoginEvent.Result.KICK_OTHER,
+                    Component.text("You are already playing at " + home + ". Leave there first."));
+        }
+    }
 
     int count() {
         return info.size();

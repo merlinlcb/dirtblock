@@ -33,4 +33,25 @@ final class Ids {
         NamespacedKey key = NamespacedKey.fromString(dimension);
         return key == null ? null : Bukkit.getWorld(key);
     }
+
+    static UUID parse(String s) {
+        try {
+            return UUID.fromString(s);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /** A block from "minecraft:overworld x y z". */
+    static org.bukkit.block.Block block(String where) {
+        String[] f = where.trim().split(" ");
+        if (f.length != 4) return null;
+        World w = world(f[0]);
+        if (w == null) return null;
+        try {
+            return w.getBlockAt(Integer.parseInt(f[1]), Integer.parseInt(f[2]), Integer.parseInt(f[3]));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
 }

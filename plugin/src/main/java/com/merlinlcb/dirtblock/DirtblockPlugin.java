@@ -27,12 +27,17 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private LocalWatcher watcher;
     private SharedItems items;
     private Applied applied;
+    /** Own changes the sync service sent back after a crash. */
+    private int replayed;
     private SharedWorld world;
     private Hlc hlc;
     private BlockStamps stamps;
     private Clashes clashes;
     private ChunkChecker checker;
     private PluginVotes votes;
+    private SharedContainers containers;
+    private PlayerSaves saves;
+    private Dupes dupes;
     private volatile boolean reconnected;
     private boolean wasConnected;
     boolean debug;
@@ -44,6 +49,9 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     SharedItems items() { return items; }
     LocalWatcher watcher() { return watcher; }
     ChunkChecker checker() { return checker; }
+    SharedContainers containers() { return containers; }
+    PlayerSaves saves() { return saves; }
+    Dupes dupes() { return dupes; }
 
     @Override
     public void onEnable() {
@@ -70,6 +78,10 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 () -> Envelope.newBuilder().setHave(applied.have()).build(),
                 () -> reconnected = true, getDataFolder().toPath().resolve("unsent.bin"));
         link.stamper = hlc;
+        dupes = new Dupes(this, getDataFolder().toPath());
+        BlockStamps containerStamps = new BlockStamps(this, hlc, "container-stamps");
+        containers = new SharedContainers(this, containerStamps, dupes);
+        saves = new PlayerSaves(this, getDataFolder().toPath().resolve("players"));
         items = new SharedItems(this);
         items.loadGone(getDataFolder().toPath().resolve("items-gone.txt"));
         world = new SharedWorld(this, getDataFolder().toPath().resolve("clock.properties"));
@@ -79,6 +91,9 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         getServer().getPluginManager().registerEvents(clashes, this);
         getServer().getPluginManager().registerEvents(watcher, this);
         getServer().getPluginManager().registerEvents(items, this);
+        getServer().getPluginManager().registerEvents(containerStamps, this);
+        getServer().getPluginManager().registerEvents(containers, this);
+        getServer().getPluginManager().registerEvents(saves, this);
         votes = new PluginVotes(this);
         getServer().getPluginManager().registerEvents(votes, this);
         getServer().getPluginManager().registerEvents(this, this);
@@ -89,6 +104,10 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     @Override
     public void onDisable() {
         if (link != null) {
+            if (containers != null) containers.flush();
+            if (saves != null) {
+                for (Player p : Bukkit.getOnlinePlayers()) saves.send(p);
+            }
             if (watcher != null) {
                 for (Player p : Bukkit.getOnlinePlayers()) watcher.sendPresence(p, false);
             }
@@ -100,6 +119,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         }
         if (remote != null) remote.clear();
         saveState();
+        if (applied != null) applied.save(); // a clean stop saves the whole world: no need to lag
     }
 
     /** What the world holds from other homes is saved alongside the world itself. */
@@ -109,10 +129,16 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     }
 
     private void saveState() {
-        if (applied != null) applied.save();
+        // Container changes still waiting for the next tick are in the world being saved: send them now.
+        if (containers != null) containers.flush();
+        // Everything this home changed so far is in the saved world; anything later is sent back
+        // by the sync service if this server dies before its next save.
+        if (applied != null && hlc != null) applied.ownSavedUpTo(hlc.now());
+        if (applied != null) applied.checkpoint();
         if (items != null) items.saveGone();
         if (world != null) world.save();
         if (stamps != null) stamps.flush();
+        if (containers != null) containers.stamps().flush();
         if (hlc != null) hlc.save();
     }
 
@@ -141,6 +167,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         watcher.tick(Bukkit.getCurrentTick());
         if (Bukkit.getCurrentTick() % 20 == 0) world.tick();
         if (Bukkit.getCurrentTick() % 10 == 5) checker.tick();
+        if (Bukkit.getCurrentTick() % 100 == 50) saves.tick();
+        if (Bukkit.getCurrentTick() % 1200 == 600) containers.sweep();
     }
 
     private void receive(Envelope env) {
@@ -160,12 +188,26 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     }
 
     private void receiveChange(Change c) {
+        if (c.getStamp().getHomeId().equals(hlc.homeId())) {
+            // Our own change, made after the last save and lost when this server died: make it again.
+            hlc.observe(c.getStamp());
+            replayed++;
+            switch (c.getBodyCase()) {
+                case BLOCK -> clashes.apply(c);
+                case CONTAINER -> containers.replay(c);
+                case PLAYER -> saves.receive(c);
+                default -> {}
+            }
+            return;
+        }
         // A catch-up can repeat changes that also came live; apply each once.
         if (!applied.mark(c.getStamp().getHomeId(), c.getHomeSeq())) return;
         hlc.observe(c.getStamp()); // anything changed here from now on comes after this
         switch (c.getBodyCase()) {
             case BLOCK -> clashes.apply(c);
-            case ITEM -> items.receive(c.getItem());
+            case ITEM -> items.receive(c);
+            case CONTAINER -> containers.apply(c);
+            case PLAYER -> saves.receive(c);
             case CLOCK -> world.receive(c.getClock());
             case WEATHER -> world.receive(c.getWeather());
             case CHAT -> {
@@ -186,6 +228,10 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 sender.sendMessage("Dirtblock: sync " + (link.connected() ? "connected" : "NOT connected")
                         + ", " + remote.count() + " remote player(s)");
                 remote.list().values().forEach(s -> sender.sendMessage("  " + s));
+                containers.status().forEach(sender::sendMessage);
+                sender.sendMessage("Changes: " + link.unsaved() + " waiting for the sync service, " + replayed + " of our own made again after a crash");
+                saves.status().forEach(sender::sendMessage);
+                sender.sendMessage(dupes.status(0).getFirst());
             }
             // Test helpers: act as if a player had placed a block or chatted.
             case "setblock" -> {
@@ -245,6 +291,49 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                     sender.sendMessage("Checking chunk " + args[1] + "," + args[2] + " with the other homes.");
                 }
                 checker.status().forEach(sender::sendMessage);
+            }
+            case "dupes" -> dupes.status(args.length > 1 ? Integer.parseInt(args[1]) : 10).forEach(sender::sendMessage);
+            // Test helpers for containers: fill one as a player would, move items between two, show one.
+            case "fill" -> {
+                if (args.length < 6) return false;
+                Block b = Bukkit.getWorlds().getFirst().getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
+                org.bukkit.Material mat = org.bukkit.Material.matchMaterial(args[4]);
+                org.bukkit.inventory.Inventory inv = SharedContainers.inventory(b);
+                if (mat == null || inv == null) return false;
+                containers.capture(b, "test");
+                var left = inv.addItem(new org.bukkit.inventory.ItemStack(mat, Integer.parseInt(args[5])));
+                sender.sendMessage("Filled; " + left.values().stream().mapToInt(org.bukkit.inventory.ItemStack::getAmount).sum() + " did not fit");
+            }
+            case "move" -> {
+                if (args.length < 8) return false;
+                World w = Bukkit.getWorlds().getFirst();
+                Block a = w.getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
+                Block z = w.getBlockAt(Integer.parseInt(args[4]), Integer.parseInt(args[5]), Integer.parseInt(args[6]));
+                sender.sendMessage(containers.move(a, z, Integer.parseInt(args[7])));
+            }
+            // Test helper: how many of an item the loaded world holds, in containers and on the ground.
+            case "count" -> {
+                if (args.length < 2) return false;
+                org.bukkit.Material mat = org.bukkit.Material.matchMaterial(args[1]);
+                if (mat == null) return false;
+                World w = Bukkit.getWorlds().getFirst();
+                long inBoxes = 0, onGround = 0;
+                for (org.bukkit.Chunk ch : w.getLoadedChunks()) {
+                    for (org.bukkit.block.BlockState st : ch.getTileEntities(false)) {
+                        org.bukkit.inventory.Inventory inv = SharedContainers.inventory(st.getBlock());
+                        if (inv == null) continue;
+                        for (org.bukkit.inventory.ItemStack s : inv.getContents()) if (s != null && s.getType() == mat) inBoxes += s.getAmount();
+                    }
+                }
+                for (org.bukkit.entity.Item it : w.getEntitiesByClass(org.bukkit.entity.Item.class)) {
+                    if (it.getItemStack().getType() == mat) onGround += it.getItemStack().getAmount();
+                }
+                sender.sendMessage("COUNT " + mat.getKey().getKey() + " " + (inBoxes + onGround) + " containers=" + inBoxes + " ground=" + onGround);
+            }
+            case "chest" -> {
+                if (args.length < 4) return false;
+                Block b = Bukkit.getWorlds().getFirst().getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
+                sender.sendMessage("CHEST " + b.getX() + " " + b.getY() + " " + b.getZ() + " " + SharedContainers.dump(b));
             }
             case "say" -> {
                 String text = String.join(" ", java.util.Arrays.copyOfRange(args, 1, args.length));

@@ -3,8 +3,9 @@
 One Minecraft world shared by several homes. Every home runs a full Paper server with the whole
 world; a small sync service links the homes and passes each change along.
 
-This is **stage 1**: creative mode, with movement, chat and block changes shared between homes.
-Players at other homes appear as Mannequins with their name and skin.
+Built so far: movement, chat and block changes shared between homes (stage 1), catching up and
+clashes (stage 2), plugins by host vote (stage 3), and chests, drops and player inventories
+(stage 4). Players at other homes appear as Mannequins with their name and skin.
 
 Items on the ground are shared too: a dropped item appears at every home, and whoever picks it up
 first takes it. Two players grabbing the same item at the same moment can both keep it; that rare
@@ -115,13 +116,63 @@ Every home runs the same extra plugins. A plugin goes in or out only by a vote o
   `startup_timeout_secs` (default 300) is how long a start may stay quiet before it counts as
   failed. `skip_plugins = ["Name"]` leaves a plugin out at this home.
 
-## Not in stage 1
+## Chests, drops and inventories
+
+**Containers.** Chests, barrels, furnaces, hoppers and every other block that holds items are
+shared. A change at one home goes out as the slots that changed. Other homes apply it as "take
+this many out, put this many in", not as "make it look like this", so two players using the same
+chest at two homes both get their way.
+
+- **Two players take the same items.** The take with the later stamp loses. Its home takes the
+  copy back from that player if they still have it; if they don't (or are offline), both keep it.
+  Either way the case is written to `plugins/Dirtblock/dupes.log`.
+- **Two players fill the same space.** The earlier put stays. Items from the later put that no
+  longer fit go back to the player who put them in, or drop on top of the container.
+- **A chest broken at another home** is removed here without spilling: the home where it was
+  broken shares its own drops.
+- **Chunk checks** also compare container contents (once a container has been left alone for 15
+  seconds) and copy the later version where they differ. Copying can make or lose items, and the
+  difference is logged as `kept` or `lost` in `dupes.log`.
+
+**`dupes.log`** has one tab-separated line per case: time (ms), outcome (`removed`, `kept`,
+`returned`, `dropped`, `lost`), count, item, where, who, and what happened. `/dirtblock dupes`
+shows the latest.
+
+**Players.** A player's home controls their position, health and inventory. Every home keeps the
+newest save of every player (inventory, ender chest, health, food, XP, effects, position), so a
+player can join any home if theirs is down and carry on with what they had. A player can be
+online at only one home at a time; a second login elsewhere is refused.
+
+**Crashes.** Nothing is lost when a game server or sync service is killed:
+
+- The game server keeps each change until its sync service confirms it was stored, and sends it
+  again after reconnecting. The sync service skips a change it already has.
+- Each container records, in its own saved data, the newest change from each home it holds. After
+  a crash, changes that never reached the disk are made again, and changes that did are skipped.
+  `applied.properties` is written one save behind for this reason.
+- After a crash the sync service sends the server its own recent changes again, in the order
+  they were made.
+
+`.test/e2e/items.sh <cycles>` runs two homes, moves items around six chests at both at once and
+kills game servers and sync services at random. It checks that both homes end with the same
+chests and that every item gained or lost is in `dupes.log`.
+
+**Upgrade the game plugin and the sync service together.** The sync service drops fields it does
+not know, so an older one would silently strip new kinds of change.
+
+## Not built yet
 
 - Host votes on long-split clashes (flagged and logged today; the later change stays).
 - Clash numbers are per home, and a clash may be logged more than once at one home when the other
   side changed the block several times.
 - The change log grows forever (no snapshots or trimming yet).
-- Block contents (signs, chests), items in containers, mobs, redstone wiring and fluids that flow on their own.
+- Sign text and other block contents that are not items, mobs, redstone wiring and fluids that flow on their own.
+- Items inside entities (donkeys, minecart chests, item frames) are not shared.
+- A copy taken back from a player who went offline is logged as kept, not removed.
+- `dupes.log` over-reports: a take that found the items already gone is logged as kept even when
+  no copy was made.
+- The record of recent takes lives in memory, so a clash that settles after a crash is logged as
+  kept rather than taken back.
 - Crops and grass grow separately at each home, so farms can drift apart.
 - Shared items don't merge into stacks on the ground.
 - Remote players are not tab-list entries (they are named in its footer), and they can't be hit.

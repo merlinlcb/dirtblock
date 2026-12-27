@@ -22,6 +22,7 @@ message Change {
     Weather weather = 10;
     PluginProposal proposal = 11;
     Vote vote = 12;
+    ContainerChange container = 13;
   }
 }
 // The day clock: from set_at_ms on, the time is full_time plus one tick per 50 ms of wall time.
@@ -45,7 +46,27 @@ message ItemMove {
   double vx = 9; double vy = 10; double vz = 11;
   int32 pickup_delay = 12; bytes thrower = 13;
 }
-message PlayerSave { bytes data = 1; }
+// Slots of a block container (chest, barrel, furnace...) that a player changed. Applied as a
+// difference: old_item's count comes out of the slot and new_item's goes in, so two players using
+// the same chest at two homes both get their way. Taking what is no longer there is a duplicate.
+message ContainerChange {
+  string dimension = 1; sint32 x = 2; sint32 y = 3; sint32 z = 4;
+  repeated SlotChange slots = 5;
+  string taker = 6;           // Where the items went or came from: "player:<uuid>" or "block:<dim> x y z"
+  repeated ContainerChange also = 7;  // Other containers changed by the same action (a transfer is one change)
+}
+message SlotChange { uint32 slot = 1; bytes old_item = 2; bytes new_item = 3; }
+// A player's own state, from the home they play at, so they can join any home with it.
+message PlayerSave {
+  bytes data = 1;             // Unused
+  bytes inventory = 2;        // ItemStack.serializeItemsAsBytes of the 41 inventory slots
+  bytes ender_chest = 3;
+  double health = 4; int32 food = 5; float saturation = 6;
+  int32 level = 7; float exp = 8;
+  string dimension = 9; double x = 10; double y = 11; double z = 12; float yaw = 13; float pitch = 14;
+  int32 held_slot = 15; string game_mode = 16;
+  int32 fire_ticks = 17; int32 air = 18;
+}
 message ChatMessage {
   string text = 1;
   string player_name = 2;     // Shown in chat; player_id stays the identity
@@ -60,7 +81,11 @@ message PlayerHome {
 message Goodbye { string home_id = 1; }
 
 // Catching up: the highest home_seq held from each home
-message Have { map<string, uint64> seen = 1; }
+// Game server to its sync service: changes it holds from each home, by seq. own_after: this
+// home's own changes stamped after it are not in the saved world (it crashed): send them back.
+message Have { map<string, uint64> seen = 1; Stamp own_after = 2; }
+// Sync service to its game server: this change is saved in the log; the game can forget it.
+message Ack { int64 time_ms = 1; uint32 counter = 2; }
 message ChunkHash { string dimension = 1; sint32 x = 2; sint32 z = 3; bytes hash = 4; }
 
 // Live only: many per second, never saved
@@ -140,6 +165,7 @@ message Envelope {
     ChunkSections sections = 9;
     PluginRequest request = 10;   // Game server to its own sync service only
     PluginNotice notice = 11;     // Sync service to its own game server only
+    Ack ack = 12;                 // Sync service to its own game server only
   }
 }
 
@@ -153,6 +179,7 @@ message ChunkCheck {
   string dimension = 2; int32 x = 3; int32 z = 4;
   int32 min_section = 5;              // Section number of the first hash (world bottom / 16)
   repeated fixed64 hashes = 6;        // One per section, bottom up; 0 = all air
+  fixed64 containers = 7;             // Hash of the contents of block containers not changed lately
 }
 message ChunkSections {
   string home_id = 1;                 // Sender
@@ -161,6 +188,13 @@ message ChunkSections {
   bool reply = 6;                     // An answer to an answer: apply, don't answer again
   repeated Section sections = 7;
   repeated string homes = 8;          // Home ids for the stamps below
+  repeated ContainerState containers = 9;  // When the container hashes differ: contents, later stamp wins
+}
+message ContainerState {
+  int32 index = 1;                    // (y << 8) | (z << 4) | x, as for BlockStamp (y is the world y)
+  bytes items = 2;                    // ItemStack.serializeItemsAsBytes
+  int64 time_ms = 3; uint32 counter = 4; uint32 home = 5;   // Stamp of the last player change; none = 0
+  string seen = 6;                    // Newest change from each home the contents hold: "home=time:counter,..."
 }
 message Section {
   int32 y = 1;                        // Section number

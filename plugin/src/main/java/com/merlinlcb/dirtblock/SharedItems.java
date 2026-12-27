@@ -55,6 +55,17 @@ final class SharedItems implements Listener {
     };
 
     private Path goneFile;
+    /** Drops a player here picked up: when, who, what. If another player took the same one, the later loses it. */
+    private record Take(com.merlinlcb.dirtblock.proto.Stamp stamp, UUID player, ItemStack stack) {}
+    private final Map<UUID, Take> taken = new LinkedHashMap<>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<UUID, Take> eldest) {
+            return size() > 10_000;
+        }
+    };
+    /** Who is picking up each drop this tick (the pickup event comes before the removal). */
+    private final Map<UUID, UUID> pickingUp = new HashMap<>();
+
     /** Drops removed as duplicates, so a second clash on the same block does not report them as taken. */
     private final java.util.Set<UUID> discarded = new java.util.HashSet<>();
 
@@ -133,7 +144,15 @@ final class SharedItems implements Listener {
     /** Part of a stack taken (full inventory or hopper): tell the others what is left. */
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPickup(EntityPickupItemEvent e) {
-        if (e.getRemaining() > 0) checkLater(e.getItem());
+        if (e.getRemaining() > 0) {
+            checkLater(e.getItem());
+            return;
+        }
+        UUID id = idOf(e.getItem());
+        if (id != null && e.getEntity() instanceof org.bukkit.entity.Player p) {
+            pickingUp.put(id, p.getUniqueId());
+            taken.put(id, new Take(null, p.getUniqueId(), e.getItem().getItemStack().clone()));
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -157,8 +176,21 @@ final class SharedItems implements Listener {
         UUID id = idOf(it);
         if (id == null) return;
         byId.remove(id);
+        UUID picker = pickingUp.remove(id);
         switch (e.getCause()) {
             case UNLOAD, PLUGIN -> {} // Still lying there; or removed by us on another home's word.
+            case PICKUP -> {
+                gone.put(id, true);
+                if (picker == null) {
+                    send(ItemMove.newBuilder().setItemId(Ids.bytes(id)).setFrom("ground").setTo("gone:pickup"));
+                    return;
+                }
+                // Stamped here, to settle it if a player at another home picked up the same drop.
+                com.merlinlcb.dirtblock.proto.Stamp stamp = plugin.hlc().now();
+                Take t = taken.get(id);
+                if (t != null) taken.put(id, new Take(stamp, picker, t.stack()));
+                send(ItemMove.newBuilder().setItemId(Ids.bytes(id)).setFrom("ground").setTo("player:" + picker), stamp);
+            }
             default -> {
                 gone.put(id, true);
                 send(ItemMove.newBuilder().setItemId(Ids.bytes(id)).setFrom("ground")
@@ -187,6 +219,17 @@ final class SharedItems implements Listener {
      */
     boolean discard(UUID id) {
         if (discarded.contains(id)) return true; // already removed by an earlier clash
+        Take t = taken.remove(id);
+        if (t != null) {
+            // A player here picked up the extra drop: take it back if they still have it.
+            discarded.add(id);
+            int n = t.stack().getAmount();
+            int back = plugin.containers().reclaim("player:" + t.player(), t.stack(), n);
+            String name = SharedContainers.name(t.stack());
+            plugin.dupes().log("removed", back, name, "drop " + id, "player:" + t.player(), "two homes broke the same block");
+            plugin.dupes().log("kept", n - back, name, "drop " + id, "player:" + t.player(), "two homes broke the same block; already used");
+            return true;
+        }
         if (gone.containsKey(id)) return false;
         gone.put(id, true);
         discarded.add(id);
@@ -196,15 +239,36 @@ final class SharedItems implements Listener {
     }
 
     private void send(ItemMove.Builder m) {
+        send(m, null);
+    }
+
+    private void send(ItemMove.Builder m, com.merlinlcb.dirtblock.proto.Stamp stamp) {
         if (plugin.debug) plugin.getLogger().info("item " + Ids.uuid(m.getItemId()) + " -> " + m.getTo());
-        plugin.link().send(Envelope.newBuilder().setChange(Change.newBuilder().setItem(m)).build(), false);
+        Change.Builder c = Change.newBuilder().setItem(m);
+        if (stamp != null) c.setStamp(stamp);
+        plugin.link().send(Envelope.newBuilder().setChange(c).build(), false);
     }
 
     // ---- other homes --------------------------------------------------------------------
 
-    void receive(ItemMove m) {
+    void receive(Change c) {
+        ItemMove m = c.getItem();
         UUID id = Ids.uuid(m.getItemId());
         if (id == null) return;
+        Take mine = taken.get(id);
+        if (mine != null && mine.stamp() != null && m.getTo().startsWith("player:")) {
+            // A player there picked up the same drop as a player here. The later one gives it back.
+            taken.remove(id);
+            String name = SharedContainers.name(mine.stack());
+            if (Hlc.ORDER.compare(mine.stamp(), c.getStamp()) > 0) {
+                int n = mine.stack().getAmount();
+                int back = plugin.containers().reclaim("player:" + mine.player(), mine.stack(), n);
+                String detail = "also picked up at " + c.getStamp().getHomeId() + " by " + m.getTo() + ", earlier";
+                plugin.dupes().log("removed", back, name, "drop " + id, "player:" + mine.player(), detail);
+                plugin.dupes().log("kept", n - back, name, "drop " + id, "player:" + mine.player(), detail + "; already used");
+            }
+            return;
+        }
         Item here = byId.get(id);
         if (here != null && !here.isValid()) here = null;
         if (m.getTo().equals("ground")) {

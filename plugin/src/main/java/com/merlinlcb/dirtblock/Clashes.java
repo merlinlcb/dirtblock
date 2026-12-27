@@ -96,8 +96,16 @@ final class Clashes implements Listener {
                 }
                 if (bothBroke) discard(theirDrops, b); // the later break's drop is the extra one
             }
-            b.setBlockData(Bukkit.createBlockData(bc.getNewState()), false);
+            SharedContainers.setQuietly(b, Bukkit.createBlockData(bc.getNewState()));
             plugin.stamps().put(b, new BlockStamps.Rec(rs, null, theirDrops));
+            if (!bc.getBlockEntity().isEmpty()) {
+                org.bukkit.inventory.Inventory inv = SharedContainers.inventory(b);
+                if (inv != null) {
+                    ItemStack[] items = ItemStack.deserializeItemsFromBytes(bc.getBlockEntity().toByteArray());
+                    inv.setContents(java.util.Arrays.copyOf(items, inv.getSize()));
+                    plugin.containers().stamps().put(b, new BlockStamps.Rec(rs, null, List.of()));
+                }
+            }
             if (plugin.debug) plugin.getLogger().info("applied " + b.getX() + " " + b.getY() + " " + b.getZ() + " " + bc.getNewState());
         } else {
             // Older than what is here: it does not apply.
@@ -180,8 +188,8 @@ final class Clashes implements Listener {
             if (plugin.items().discard(id)) {
                 if (plugin.debug) plugin.getLogger().info("Removed duplicate drop " + id + " from " + b.getX() + " " + b.getY() + " " + b.getZ());
             } else {
-                plugin.getLogger().info("Duplicate drop " + id + " from " + b.getX() + " " + b.getY() + " " + b.getZ()
-                        + " was already picked up; both keep it.");
+                // Picked up at another home: that home takes it back or logs it.
+                if (plugin.debug) plugin.getLogger().info("Duplicate drop " + id + " was picked up at another home");
             }
         }
     }
@@ -219,7 +227,7 @@ final class Clashes implements Listener {
                 String state = lost ? f[8] : f[6];
                 BlockData data = Bukkit.createBlockData(state);
                 plugin.watcher().touch(b, null);
-                b.setBlockData(data, false);
+                SharedContainers.setQuietly(b, data);
                 return "Restored " + b.getX() + " " + b.getY() + " " + b.getZ() + " to " + state;
             }
             return "No clash #" + id;

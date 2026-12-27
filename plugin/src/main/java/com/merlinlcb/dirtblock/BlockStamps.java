@@ -41,7 +41,12 @@ final class BlockStamps implements Listener {
     private final Map<World, Map<Long, Cached>> cache = new HashMap<>();
 
     BlockStamps(DirtblockPlugin plugin, Hlc hlc) {
-        this.key = new NamespacedKey(plugin, "stamps");
+        this(plugin, hlc, "stamps");
+    }
+
+    /** A second set under another name: containers keep the stamp of their last contents change. */
+    BlockStamps(DirtblockPlugin plugin, Hlc hlc, String name) {
+        this.key = new NamespacedKey(plugin, name);
         this.hlc = hlc;
     }
 

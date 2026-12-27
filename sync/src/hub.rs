@@ -14,7 +14,7 @@ use crate::hlc::{self, Hlc};
 use crate::install::{self, Inst, Installer, Wanted};
 use crate::plugins::{self, Event, Registry, Status};
 use crate::store::Store;
-use crate::pb::{self, change, envelope::Body, Envelope};
+use crate::pb::{self, change, envelope::Body, Envelope, Stamp};
 use iroh::{EndpointId, PublicKey, SecretKey};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -81,7 +81,7 @@ impl Hub {
         let next_seq = store.max_seq(&home_id) + 1;
         // Proposals and votes: replayed from the log, so every home works them out the same way.
         let mut registry = Registry::new(hosts);
-        match store.missing(&HashMap::new(), None) {
+        match store.missing(&HashMap::new(), None, None) {
             Ok(all) => {
                 for c in all {
                     let Some(s) = c.stamp.clone() else { continue };
@@ -139,9 +139,17 @@ impl Hub {
         }
     }
 
+    /// Tell the game server a change of its own is saved in the log.
+    fn ack(st: &mut State, s: &Stamp) {
+        if let Some(tx) = &st.game {
+            let env = Envelope { body: Some(Body::Ack(pb::Ack { time_ms: s.time_ms, counter: s.counter })) };
+            let _ = tx.send(Arc::new(frame::encode(&env)));
+        }
+    }
+
     /// Every change the holder of `have` lacks, as one run of frames.
-    fn catch_up(st: &mut State, have: &HashMap<String, u64>, skip_home: Option<&str>) -> (usize, Vec<u8>) {
-        let changes = match st.store.missing(have, skip_home) {
+    fn catch_up(st: &mut State, have: &HashMap<String, u64>, skip_home: Option<&str>, own_after: Option<&Stamp>) -> (usize, Vec<u8>) {
+        let changes = match st.store.missing(have, skip_home, own_after) {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!("reading the change log failed: {e:#}");
@@ -212,19 +220,28 @@ impl Hub {
                         }
                         _ => c.stamp = Some(st.hlc.now()),
                     }
+                    let stamp = c.stamp.clone().unwrap_or_default();
+                    // The game resends what it had not heard back about when the link broke.
+                    if st.store.has_stamp(&stamp) {
+                        Self::ack(&mut st, &stamp);
+                        return;
+                    }
                     c.home_seq = st.next_seq;
                     st.next_seq += 1;
                     if let Err(e) = st.store.append(c) {
                         tracing::error!("saving a change failed: {e:#}");
+                        return; // not acked: the game sends it again
                     }
+                    Self::ack(&mut st, &stamp);
                     // Under the lock, so a peer's catch-up and this broadcast cannot cross.
                     self.send_peers(None, lane, &env);
                     return;
                 }
                 Some(Body::Have(h)) => {
                     // The game server's own changes come from it, so it never needs them back.
-                    let (n, bytes) = Self::catch_up(&mut st, &h.seen, Some(&self.home_id));
-                    tracing::info!(changes = n, "catching up the game server");
+                    // Its own changes too, if it crashed after sending them and before saving them.
+                    let (n, bytes) = Self::catch_up(&mut st, &h.seen, Some(&self.home_id), h.own_after.as_ref());
+                    tracing::info!(changes = n, own_after = h.own_after.as_ref().map(|s| s.time_ms), "catching up the game server");
                     if let Some(tx) = &st.game {
                         if !bytes.is_empty() {
                             let _ = tx.send(Arc::new(bytes));
@@ -299,7 +316,7 @@ impl Hub {
                 self.send_peers(Some(peer), Lane::Reliable, &env);
             }
             Some(Body::Have(h)) => {
-                let (n, bytes) = Self::catch_up(&mut st, &h.seen, None);
+                let (n, bytes) = Self::catch_up(&mut st, &h.seen, None, None);
                 tracing::info!(home = %peer_home, changes = n, "catching up a home");
                 // Sent even when empty: it tells the link the peer is caught up.
                 let _ = self.to_peers.send(Outbound { from: None, to: Some(peer), lane: Lane::Reliable, bytes: Arc::new(bytes) });
@@ -325,7 +342,7 @@ impl Hub {
 
     /// What this home holds, to send a peer right after Hello.
     pub fn have(&self) -> pb::Have {
-        pb::Have { seen: self.state.lock().unwrap().store.have() }
+        pb::Have { seen: self.state.lock().unwrap().store.have(), own_after: None }
     }
 
     /// Frames to send a peer right after it connects: who is playing here now.

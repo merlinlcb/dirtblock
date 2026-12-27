@@ -9,18 +9,28 @@ use crate::hlc;
 use crate::pb::{Change, Stamp};
 use anyhow::{Context, Result};
 use prost::Message;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const MAX_CHANGE: u32 = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy)]
+struct At {
+    offset: u64,
+    len: u32,
+    time_ms: i64,
+    counter: u32,
+}
+
 pub struct Store {
     file: File,
     end: u64,
-    /// home -> seq -> (offset of the encoded change, its length)
-    index: HashMap<String, BTreeMap<u64, (u64, u32)>>,
+    /// home -> seq -> where the encoded change is, and its stamp
+    index: HashMap<String, BTreeMap<u64, At>>,
+    /// Every stamp held, so a change sent twice (a game server resending after the link broke) is kept once
+    stamps: HashSet<(String, i64, u32)>,
     /// home -> highest seq with every seq from 1 up to it held
     contiguous: HashMap<String, u64>,
     latest: Option<Stamp>,
@@ -36,7 +46,7 @@ impl Store {
             .create(true)
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
-        let mut store = Store { file, end: 0, index: HashMap::new(), contiguous: HashMap::new(), latest: None };
+        let mut store = Store { file, end: 0, index: HashMap::new(), stamps: HashSet::new(), contiguous: HashMap::new(), latest: None };
 
         let mut rd = BufReader::new(store.file.try_clone()?);
         rd.seek(SeekFrom::Start(0))?;
@@ -74,7 +84,8 @@ impl Store {
     fn note(&mut self, c: &Change, offset: u64, len: u32) {
         let Some(stamp) = &c.stamp else { return };
         let seqs = self.index.entry(stamp.home_id.clone()).or_default();
-        seqs.insert(c.home_seq, (offset, len));
+        seqs.insert(c.home_seq, At { offset, len, time_ms: stamp.time_ms, counter: stamp.counter });
+        self.stamps.insert((stamp.home_id.clone(), stamp.time_ms, stamp.counter));
         let top = self.contiguous.entry(stamp.home_id.clone()).or_insert(0);
         while seqs.contains_key(&(*top + 1)) {
             *top += 1;
@@ -86,6 +97,11 @@ impl Store {
 
     pub fn has(&self, home: &str, seq: u64) -> bool {
         self.index.get(home).is_some_and(|m| m.contains_key(&seq))
+    }
+
+    /// Whether a change with exactly this stamp is held already.
+    pub fn has_stamp(&self, s: &Stamp) -> bool {
+        self.stamps.contains(&(s.home_id.clone(), s.time_ms, s.counter))
     }
 
     /// Highest seq held from a home (0 if none).
@@ -116,27 +132,40 @@ impl Store {
         self.contiguous.clone()
     }
 
-    /// Every change the holder of `have` is missing, oldest first by stamp.
-    pub fn missing(&mut self, have: &HashMap<String, u64>, skip_home: Option<&str>) -> Result<Vec<Change>> {
+    /// Every change the holder of `have` is missing, oldest first by stamp. From `skip_home`
+    /// only those stamped after `own_after`, if given (its own changes it lost in a crash).
+    pub fn missing(&mut self, have: &HashMap<String, u64>, skip_home: Option<&str>, own_after: Option<&Stamp>) -> Result<Vec<Change>> {
         let mut wanted = Vec::new();
         for (home, seqs) in &self.index {
             if Some(home.as_str()) == skip_home {
+                if let Some(after) = own_after {
+                    wanted.extend(seqs.values().filter(|at| (at.time_ms, at.counter) > (after.time_ms, after.counter)).copied());
+                }
                 continue;
             }
             let from = have.get(home).copied().unwrap_or(0) + 1;
             wanted.extend(seqs.range(from..).map(|(_, at)| *at));
         }
+        // For this home's own game server, in the order they were stored, which is the order the
+        // game applied them: replaying two clashing changes in another order settles the clash
+        // differently. For another home, in stamp order.
+        let game = skip_home.is_some();
+        if game {
+            wanted.sort_by_key(|at| at.offset);
+        }
         let mut out = Vec::with_capacity(wanted.len());
-        for (offset, len) in wanted {
+        for At { offset, len, .. } in wanted {
             self.file.seek(SeekFrom::Start(offset))?;
             let mut buf = vec![0u8; len as usize];
             self.file.read_exact(&mut buf)?;
             out.push(Change::decode(buf.as_slice())?);
         }
-        out.sort_by(|a, b| match (&a.stamp, &b.stamp) {
-            (Some(x), Some(y)) => hlc::cmp(x, y),
-            _ => std::cmp::Ordering::Equal,
-        });
+        if !game {
+            out.sort_by(|a, b| match (&a.stamp, &b.stamp) {
+                (Some(x), Some(y)) => hlc::cmp(x, y),
+                _ => std::cmp::Ordering::Equal,
+            });
+        }
         Ok(out)
     }
 }
@@ -177,10 +206,10 @@ mod tests {
         assert!(s.has("b", 1) && !s.has("a", 3));
         assert_eq!(s.latest().unwrap().time_ms, 40);
         let have = HashMap::from([("a".to_string(), 1)]);
-        let got: Vec<_> = s.missing(&have, None).unwrap().iter().map(|c| c.home_seq * 100 + c.stamp.as_ref().unwrap().time_ms as u64).collect();
+        let got: Vec<_> = s.missing(&have, None, None).unwrap().iter().map(|c| c.home_seq * 100 + c.stamp.as_ref().unwrap().time_ms as u64).collect();
         // b1 (t5), a2 (t20), a4 (t40): sorted by time
         assert_eq!(got, vec![105, 220, 440]);
-        assert_eq!(s.missing(&have, Some("a")).unwrap().len(), 1);
+        assert_eq!(s.missing(&have, Some("a"), None).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

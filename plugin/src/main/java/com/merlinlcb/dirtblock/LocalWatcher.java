@@ -361,6 +361,11 @@ final class LocalWatcher implements Listener {
                     .setOldState(e.getValue()).setNewState(now)
                     .setPlaced(wasPlaced);
             for (UUID d : broke) bc.addDrops(Ids.bytes(d));
+            // A block placed with items in it (a filled shulker box) brings them along.
+            org.bukkit.inventory.Inventory held = wasPlaced ? SharedContainers.inventory(b) : null;
+            if (held != null && !held.isEmpty()) {
+                bc.setBlockEntity(com.google.protobuf.ByteString.copyFrom(ItemStack.serializeItemsAsBytes(held.getContents())));
+            }
             // Stamped here, so the block knows its stamp now: a late, older change will not undo it.
             com.merlinlcb.dirtblock.proto.Stamp stamp = plugin.hlc().now();
             plugin.stamps().put(b, new BlockStamps.Rec(stamp, wasPlaced ? who : null, broke));
