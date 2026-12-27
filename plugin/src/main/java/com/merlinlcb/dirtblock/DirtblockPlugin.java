@@ -715,7 +715,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             }
             case "hit" -> sender.sendMessage(combat.testHit(java.util.UUID.fromString(args[1]), Float.parseFloat(args[2])));
             case "propose", "vote", "plugins", "invite", "join", "unhost", "hosts", "maintenance", "netcut",
-                 "claim", "unclaim", "areas", "accept", "decline", "homeof", "testjoin", "testmove", "compact", "snapshot" -> { return votes.command(sender, sub, args); }
+                 "claim", "unclaim", "areas", "accept", "decline", "homeof", "testjoin", "testmove", "compact", "snapshot", "rejoin" -> { return votes.command(sender, sub, args); }
             // Test helper: could this player (uuid, or "none" for the world itself) change this block?
             case "cando" -> {
                 if (args.length < 5) return false;

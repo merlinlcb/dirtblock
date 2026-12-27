@@ -11,7 +11,7 @@
 
 use crate::hlc;
 use crate::hosts::{check, HostBook};
-use crate::pb::{OpEntry, OpProposal, OpSeed, Stamp, Vote, WhitelistChange, WhitelistSeed};
+use crate::pb::{OpEntry, OpProposal, OpSeed, SettingChange, SettingSeed, Stamp, Vote, WhitelistChange, WhitelistSeed};
 use iroh::SecretKey;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -87,6 +87,44 @@ pub fn valid_wl(c: &WhitelistChange) -> bool {
     c.player.as_ref().is_some_and(|e| e.player_uuid.len() == 16) && !c.home_id.is_empty() && check(&c.host_key, &c.signature, &wl_msg(c))
 }
 
+fn hashed_msg(tag: &[u8], body: Vec<u8>) -> Vec<u8> {
+    let mut m = tag.to_vec();
+    m.extend_from_slice(&Sha256::digest(body));
+    m
+}
+
+fn set_seed_msg(s: &SettingSeed) -> Vec<u8> {
+    let mut q = s.clone();
+    q.signature.clear();
+    hashed_msg(b"dirtblock-setseed/1", q.encode_to_vec())
+}
+
+fn set_msg(c: &SettingChange) -> Vec<u8> {
+    let mut q = c.clone();
+    q.signature.clear();
+    hashed_msg(b"dirtblock-set/1", q.encode_to_vec())
+}
+
+pub fn sign_set_seed(key: &SecretKey, s: &mut SettingSeed) {
+    s.host_key = key.public().as_bytes().to_vec();
+    s.signature.clear();
+    s.signature = key.sign(&set_seed_msg(s)).to_bytes().to_vec();
+}
+
+pub fn sign_set(key: &SecretKey, c: &mut SettingChange) {
+    c.host_key = key.public().as_bytes().to_vec();
+    c.signature.clear();
+    c.signature = key.sign(&set_msg(c)).to_bytes().to_vec();
+}
+
+pub fn valid_set_seed(s: &SettingSeed) -> bool {
+    !s.home_id.is_empty() && check(&s.host_key, &s.signature, &set_seed_msg(s))
+}
+
+pub fn valid_set(c: &SettingChange) -> bool {
+    !c.settings.is_empty() && !c.home_id.is_empty() && check(&c.host_key, &c.signature, &set_msg(c))
+}
+
 pub fn valid_proposal(p: &OpProposal) -> bool {
     p.player.as_ref().is_some_and(|e| e.player_uuid.len() == 16) && check(&p.proposer_key, &p.signature, &proposal_msg(&subject(p)))
 }
@@ -145,6 +183,8 @@ pub enum Event {
     Changed,
     /// The whitelist changed.
     WhitelistChanged,
+    /// A shared setting changed.
+    SettingsChanged,
 }
 
 #[derive(Default)]
@@ -162,6 +202,12 @@ pub struct Ops {
     pub whitelist: BTreeMap<Vec<u8>, OpEntry>,
     /// Homes whose whitelist seed counts.
     pub wl_seeded: HashSet<String>,
+    set_seeds: Vec<(Stamp, SettingSeed)>,
+    set_changes: Vec<(Stamp, SettingChange)>,
+    /// The shared settings now (bans, game rules, ...). Unset keys (an empty value) are left out.
+    pub settings: BTreeMap<String, String>,
+    /// Homes whose settings seed counts.
+    pub set_seeded: HashSet<String>,
 }
 
 enum Item<'a> {
@@ -170,6 +216,8 @@ enum Item<'a> {
     Vote(&'a Vote),
     WlSeed(&'a WhitelistSeed),
     Wl(&'a WhitelistChange),
+    SetSeed(&'a SettingSeed),
+    Set(&'a SettingChange),
 }
 
 impl Ops {
@@ -220,6 +268,22 @@ impl Ops {
         self.recompute(book)
     }
 
+    pub fn add_set_seed(&mut self, book: &HostBook, s: &Stamp, seed: SettingSeed) -> Vec<Event> {
+        if !valid_set_seed(&seed) || self.set_seeds.iter().any(|(t, _)| t == s) {
+            return vec![];
+        }
+        self.set_seeds.push((s.clone(), seed));
+        self.recompute(book)
+    }
+
+    pub fn add_set(&mut self, book: &HostBook, s: &Stamp, c: SettingChange) -> Vec<Event> {
+        if !valid_set(&c) || self.set_changes.iter().any(|(t, _)| t == s) {
+            return vec![];
+        }
+        self.set_changes.push((s.clone(), c));
+        self.recompute(book)
+    }
+
     /// A vote naming one of our proposals. False if it names none (the caller keeps it waiting).
     pub fn add_vote(&mut self, book: &HostBook, s: &Stamp, v: Vote) -> Option<Vec<Event>> {
         let id = <Hash>::try_from(v.subject_sha256.as_slice()).ok()?;
@@ -253,6 +317,12 @@ impl Ops {
         for (s, c) in &self.wl_changes {
             items.push((s, Item::Wl(c)));
         }
+        for (s, x) in &self.set_seeds {
+            items.push((s, Item::SetSeed(x)));
+        }
+        for (s, c) in &self.set_changes {
+            items.push((s, Item::Set(c)));
+        }
         items.sort_by(|a, b| hlc::cmp(a.0, b.0));
 
         let mut list: BTreeMap<Vec<u8>, OpEntry> = BTreeMap::new();
@@ -262,6 +332,9 @@ impl Ops {
         let mut open: Vec<Hash> = Vec::new();
         let mut wl: BTreeMap<Vec<u8>, OpEntry> = BTreeMap::new();
         let mut wl_seeded: HashSet<String> = HashSet::new();
+        // Every key ever decided, unset ones included (so a later seed does not bring back a pardoned ban).
+        let mut set: BTreeMap<String, String> = BTreeMap::new();
+        let mut set_seeded: HashSet<String> = HashSet::new();
 
         // Approve what has enough yes votes, in stamp order of the proposals, until nothing moves:
         // an approval changes who may vote on the others.
@@ -374,6 +447,28 @@ impl Ops {
                         wl.remove(&e.player_uuid);
                     }
                 }
+                Item::SetSeed(seed) => {
+                    if set_seeded.contains(&seed.home_id) || !key_of(book, &seed.home_id, &seed.host_key) {
+                        continue;
+                    }
+                    set_seeded.insert(seed.home_id.clone());
+                    for x in &seed.settings {
+                        if !x.key.is_empty() && !set.contains_key(&x.key) {
+                            set.insert(x.key.clone(), x.value.clone());
+                        }
+                    }
+                }
+                Item::Set(c) => {
+                    let ok = (c.by_uuid.is_empty() || list.contains_key(&c.by_uuid))
+                        && key_of(book, &c.home_id, &c.host_key)
+                        && book.hosts_at(s).contains(&c.host_key);
+                    if !ok {
+                        continue;
+                    }
+                    for x in c.settings.iter().filter(|x| !x.key.is_empty()) {
+                        set.insert(x.key.clone(), x.value.clone());
+                    }
+                }
             }
             settle(&self.props, &mut list, &mut open, &mut status, &latest);
         }
@@ -401,6 +496,12 @@ impl Ops {
         }
         self.whitelist = wl;
         self.wl_seeded = wl_seeded;
+        set.retain(|_, v| !v.is_empty());
+        if set != self.settings {
+            out.push(Event::SettingsChanged);
+        }
+        self.settings = set;
+        self.set_seeded = set_seeded;
         out
     }
 
@@ -430,7 +531,7 @@ fn count(p: &OpProposal, list: &BTreeMap<Vec<u8>, OpEntry>, votes: Option<&BTree
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pb::Host;
+    use crate::pb::{Host, Setting};
 
     fn st(t: i64, home: &str) -> Stamp {
         Stamp { time_ms: t, counter: 0, home_id: home.into() }
@@ -501,6 +602,53 @@ mod tests {
         fn wl_has(&self, n: u8) -> bool {
             self.ops.whitelist.contains_key(&uuid(n))
         }
+        fn set_seed(&mut self, home: usize, kv: &[(&str, &str)]) {
+            let settings = kv.iter().map(|(k, v)| Setting { key: k.to_string(), value: v.to_string() }).collect();
+            let mut s = SettingSeed { home_id: format!("h{home}"), settings, ..Default::default() };
+            sign_set_seed(&self.keys[home], &mut s);
+            self.t += 1;
+            let stamp = st(self.t, &format!("h{home}"));
+            self.ops.add_set_seed(&self.book, &stamp, s);
+        }
+        fn set(&mut self, home: usize, k: &str, v: &str, by: Option<u8>) -> Vec<Event> {
+            let mut c = SettingChange {
+                settings: vec![Setting { key: k.into(), value: v.into() }], home_id: format!("h{home}"),
+                by_uuid: by.map(uuid).unwrap_or_default(), nonce: vec![self.t as u8], ..Default::default()
+            };
+            sign_set(&self.keys[home], &mut c);
+            self.t += 1;
+            let stamp = st(self.t, &format!("h{home}"));
+            self.ops.add_set(&self.book, &stamp, c)
+        }
+        fn get(&self, k: &str) -> Option<&str> {
+            self.ops.settings.get(k).map(|s| s.as_str())
+        }
+    }
+
+    #[test]
+    fn the_first_homes_settings_win_and_ops_or_consoles_change_them_everywhere() {
+        let mut w = world();
+        w.seed(0, vec![entry(1, "h0")]);
+        w.set_seed(0, &[("difficulty", "easy"), ("gamerule:world:keepInventory", "true"), ("ban:aa", "x\tgrief")]);
+        w.set_seed(1, &[("difficulty", "hard"), ("gamerule:world:doFireTick", "false"), ("ban:bb", "y\tspam")]);
+        assert_eq!(w.get("difficulty"), Some("easy"), "the first home's value wins");
+        assert_eq!(w.get("gamerule:world:doFireTick"), Some("false"), "keys only the second home has join");
+        assert!(w.get("ban:aa").is_some() && w.get("ban:bb").is_some(), "both homes' bans join");
+        assert!(w.set(1, "difficulty", "hard", Some(1)).contains(&Event::SettingsChanged), "an op changes it from any home");
+        assert_eq!(w.get("difficulty"), Some("hard"));
+        w.set(0, "difficulty", "peaceful", Some(5));
+        assert_eq!(w.get("difficulty"), Some("hard"), "a non-op cannot");
+        w.set(1, "ban:aa", "", None);
+        assert_eq!(w.get("ban:aa"), None, "a console pardon unsets it");
+    }
+
+    #[test]
+    fn a_pardon_is_not_undone_by_a_later_homes_seed() {
+        let mut w = world();
+        w.set_seed(0, &[("ban:aa", "x\tgrief")]);
+        w.set(0, "ban:aa", "", None);
+        w.set_seed(1, &[("ban:aa", "x\tgrief")]);
+        assert_eq!(w.get("ban:aa"), None);
     }
 
     #[test]

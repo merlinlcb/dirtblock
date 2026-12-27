@@ -404,6 +404,18 @@ final class PluginVotes implements Listener {
             case "areas" -> r.setKind("areas");
             case "compact" -> r.setKind("compact");
             case "snapshot" -> r.setKind("snapshot");
+            case "rejoin" -> {
+                // Throws away this home's world for another home's copy: the console only.
+                if (sender instanceof Player) {
+                    sender.sendMessage("Only the server console can do that: it replaces this home's world with another home's.");
+                    return true;
+                }
+                if (n < 2 || !args[1].equals("confirm")) {
+                    sender.sendMessage("dirtblock rejoin confirm: replace this world with a copy from a linked home at the next restart. Player changes made here are kept; the terrain becomes theirs.");
+                    return true;
+                }
+                r.setKind("rejoin");
+            }
             case "accept", "decline" -> {
                 if (n < 2) return false;
                 r.setKind(sub).setArg(args[1]);

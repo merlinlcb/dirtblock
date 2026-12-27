@@ -97,6 +97,15 @@ impl Snapshots {
         self.install = i;
     }
 
+    /// Forget every copy (a home starting over from another's world), so none is offered again.
+    pub fn forget_all(&mut self) -> Result<()> {
+        self.list.clear();
+        let tmp = self.dir.join("snapshots.pb.tmp");
+        std::fs::write(&tmp, SnapshotList { list: vec![] }.encode_to_vec())?;
+        std::fs::rename(&tmp, self.dir.join("snapshots.pb"))?;
+        Ok(())
+    }
+
     /// Add a finished copy; the oldest beyond KEEP is deleted with its files.
     pub fn add(&mut self, info: SnapshotInfo, files: &Files) -> Result<()> {
         self.list.push(info);
@@ -134,6 +143,8 @@ pub fn kept(c: &Change) -> bool {
             | Some(change::Body::Op(_))
             | Some(change::Body::WlSeed(_))
             | Some(change::Body::Wl(_))
+            | Some(change::Body::SetSeed(_))
+            | Some(change::Body::Set(_))
     )
 }
 

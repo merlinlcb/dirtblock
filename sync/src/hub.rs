@@ -83,6 +83,8 @@ struct State {
     ops_seeded: bool,
     /// The game told us its whitelist this run (see send_whitelist).
     wl_seeded: bool,
+    /// The game told us its shared settings this run (see send_settings).
+    set_seeded: bool,
     /// The newest signed release of Dirtblock itself (crate::update).
     release: Option<pb::Release>,
     up: UpState,
@@ -210,6 +212,8 @@ impl Hub {
                         Some(change::Body::Op(p)) => drop(registry.add_op(&s, p)),
                         Some(change::Body::WlSeed(x)) => drop(registry.add_wl_seed(&s, x)),
                         Some(change::Body::Wl(c)) => drop(registry.add_wl(&s, c)),
+                        Some(change::Body::SetSeed(x)) => drop(registry.add_set_seed(&s, x)),
+                        Some(change::Body::Set(c)) => drop(registry.add_set(&s, c)),
                         Some(change::Body::Hosts(l)) => drop(registry.add_host_list(&s, l)),
                         Some(change::Body::Invite(i)) => drop(registry.add_invite(&s, i)),
                         Some(change::Body::Registration(r)) if land::valid_home(&r) => drop(land.add_home(&s, r)),
@@ -256,6 +260,7 @@ impl Hub {
                 game_version: String::new(),
                 ops_seeded: false,
                 wl_seeded: false,
+                set_seeded: false,
                 release,
                 up: UpState::load(&data_dir),
                 countdown: None,
@@ -568,6 +573,20 @@ impl Hub {
                             return;
                         }
                         st.registry.add_wl(stamp, c.clone())
+                    }
+                    Some(change::Body::SetSeed(x)) => {
+                        if !crate::ops::valid_set_seed(x) {
+                            tracing::warn!(home = %peer_home, "dropped a settings seed with a bad signature");
+                            return;
+                        }
+                        st.registry.add_set_seed(stamp, x.clone())
+                    }
+                    Some(change::Body::Set(c)) => {
+                        if !crate::ops::valid_set(c) {
+                            tracing::warn!(home = %peer_home, "dropped a settings change with a bad signature");
+                            return;
+                        }
+                        st.registry.add_set(stamp, c.clone())
                     }
                     Some(change::Body::Hosts(l)) => {
                         if !hosts::valid_list(l) {
@@ -985,6 +1004,16 @@ impl Hub {
         Self::send_game(st, &env);
     }
 
+    /// Hand the game the shared settings (bans, game rules, ...), once this home has seeded its own.
+    fn send_settings(st: &mut State) {
+        if st.game.is_none() || !st.set_seeded {
+            return;
+        }
+        let settings = st.registry.ops.settings.iter().map(|(k, v)| pb::Setting { key: k.clone(), value: v.clone() }).collect();
+        let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { settings, settings_answer: true, ..Default::default() })) };
+        Self::send_game(st, &env);
+    }
+
     /// Save, stamp and pass along a change made by this sync service itself.
     fn local_change(&self, st: &mut State, body: change::Body, player: Vec<u8>) -> pb::Stamp {
         let stamp = st.hlc.now();
@@ -1022,6 +1051,7 @@ impl Hub {
                 Event::ClashApproved(id) => Self::send_restores(st, &[id]),
                 Event::Op(crate::ops::Event::Changed) => Self::send_ops(st),
                 Event::Op(crate::ops::Event::WhitelistChanged) => Self::send_whitelist(st),
+                Event::Op(crate::ops::Event::SettingsChanged) => Self::send_settings(st),
                 Event::HostProposed(id) => {
                     let e = &st.registry.book.proposals[&id];
                     let Ok(ih) = <hosts::Hash>::try_from(e.list.invite_sha256.as_slice()) else { continue };
@@ -1168,7 +1198,9 @@ impl Hub {
                     format!("Approved {}: {} is no longer an op at any home.", plugins::short(id), p.name())
                 }]
             }
-            Event::Op(crate::ops::Event::Changed) | Event::Op(crate::ops::Event::WhitelistChanged) => vec![],
+            Event::Op(crate::ops::Event::Changed)
+            | Event::Op(crate::ops::Event::WhitelistChanged)
+            | Event::Op(crate::ops::Event::SettingsChanged) => vec![],
             Event::HostsChanged(_) => {
                 let cur = st.registry.book.current();
                 vec![format!("Host list version {} approved ({}). Hosts: {}.", cur.version, cur.reason, Self::host_names(cur))]
@@ -1334,6 +1366,19 @@ impl Hub {
                 return;
             }
             "whitelist" => self.change_whitelist(st, &r),
+            "setseed" => {
+                if !st.registry.ops.set_seeded.contains(&self.home_id) {
+                    let mut seed = pb::SettingSeed { home_id: self.home_id.clone(), settings: r.settings.clone(), ..Default::default() };
+                    crate::ops::sign_set_seed(&self.key, &mut seed);
+                    let stamp = self.local_change(st, change::Body::SetSeed(seed.clone()), vec![]);
+                    drop(st.registry.add_set_seed(&stamp, seed));
+                    tracing::info!(settings = r.settings.len(), "this home's settings join the shared settings");
+                }
+                st.set_seeded = true;
+                Self::send_settings(st);
+                return;
+            }
+            "set" => self.change_settings(st, &r),
             "op" => self.propose_op(st, &r),
             "propose" => self.propose(st, &r),
             "vote" => self.vote(st, &r),
@@ -1382,6 +1427,7 @@ impl Hub {
             }
             "compact" => self.compact_locked(st),
             "snapshot" => self.start_snapshot(st),
+            "rejoin" => self.rejoin(st),
             "snapshotstart" => {
                 // The game saved the world: this is what it holds. Our own changes so far are in it.
                 let mut covers = snapshot::parse_covers(&r.arg);
@@ -1552,6 +1598,33 @@ impl Hub {
             return vec![];
         }
         vec![format!("Shared whitelist, at every home: {}.", done.join(", "))]
+    }
+
+    /// Bans, game rules, difficulty, world border or spawn changed by an op or the console: at every home at once.
+    fn change_settings(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
+        if !r.player_uuid.is_empty() && !st.registry.ops.is_op(&r.player_uuid) {
+            return vec!["Only ops on the shared op list can change settings shared by every home.".into()];
+        }
+        let settings: Vec<pb::Setting> = r
+            .settings
+            .iter()
+            .filter(|x| !x.key.is_empty() && st.registry.ops.settings.get(&x.key).map(String::as_str).unwrap_or("") != x.value)
+            .cloned()
+            .collect();
+        if settings.is_empty() {
+            return vec![];
+        }
+        let mut c = pb::SettingChange {
+            settings: settings.clone(), home_id: self.home_id.clone(), by_uuid: r.player_uuid.clone(), by_name: r.player_name.clone(),
+            nonce: st.next_seq.to_be_bytes().to_vec(), ..Default::default()
+        };
+        crate::ops::sign_set(&self.key, &mut c);
+        let stamp = self.local_change(st, change::Body::Set(c.clone()), r.player_uuid.clone());
+        let ev = st.registry.add_set(&stamp, c);
+        let what: Vec<String> = settings.iter().map(describe_setting).collect();
+        tracing::info!(by = %r.player_name, changes = %what.join(", "), "shared settings changed");
+        self.on_events(st, ev);
+        vec![format!("At every home: {}.", what.join(", "))]
     }
 
     fn propose_op(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
@@ -2022,6 +2095,8 @@ impl Hub {
                     Some(change::Body::Op(p)) => drop(reg.add_op(&s, p)),
                     Some(change::Body::WlSeed(x)) => drop(reg.add_wl_seed(&s, x)),
                     Some(change::Body::Wl(c)) => drop(reg.add_wl(&s, c)),
+                    Some(change::Body::SetSeed(x)) => drop(reg.add_set_seed(&s, x)),
+                    Some(change::Body::Set(c)) => drop(reg.add_set(&s, c)),
                     Some(change::Body::Hosts(l)) => drop(reg.add_host_list(&s, l)),
                     Some(change::Body::Invite(i)) => drop(reg.add_invite(&s, i)),
                     _ => {}
@@ -2316,6 +2391,26 @@ impl Hub {
         vec!["Making a world copy for joining homes (the world saves; this can take a minute).".into()]
     }
 
+    /// Start over from another home's world copy, as a joining home does (for a home whose world
+    /// was made wrong). This home's own copies are of the old world: they are forgotten.
+    fn rejoin(&self, st: &mut State) -> Vec<String> {
+        if st.snaps.joining.is_some() || st.snaps.install.is_some() {
+            return vec!["Already waiting for a world copy.".into()];
+        }
+        let linked: Vec<String> = self.links.lock().unwrap().mine.iter().cloned().collect();
+        if linked.is_empty() {
+            return vec!["No other home is linked now, so there is no one to take a world copy from.".into()];
+        }
+        if let Err(e) = st.snaps.forget_all() {
+            return vec![format!("Forgetting this home's world copies failed: {e:#}")];
+        }
+        st.snaps.set_joining(Some(None));
+        st.snap_asked = Some(std::time::Instant::now());
+        tracing::warn!(from = %linked.join(", "), "rejoining: asking for another home's world copy");
+        self.send_peers(None, Lane::Live, &Envelope { body: Some(Body::SnapshotAsk(pb::SnapshotAsk {})) });
+        vec![format!("Asked {} for a world copy. Once it is here the game server restarts to put it in place.", linked.join(", "))]
+    }
+
     /// Timer: make a copy when the newest is older than `max_age_ms`. Only hosts do.
     pub fn maybe_snapshot(&self, max_age_ms: i64) {
         let mut st = self.state.lock().unwrap();
@@ -2436,6 +2531,8 @@ impl Hub {
                 Some(change::Body::Op(p)) if crate::ops::valid_proposal(p) => drop(st.registry.add_op(&s, p.clone())),
                 Some(change::Body::WlSeed(x)) if crate::ops::valid_wl_seed(x) => drop(st.registry.add_wl_seed(&s, x.clone())),
                 Some(change::Body::Wl(c)) if crate::ops::valid_wl(c) => drop(st.registry.add_wl(&s, c.clone())),
+                Some(change::Body::SetSeed(x)) if crate::ops::valid_set_seed(x) => drop(st.registry.add_set_seed(&s, x.clone())),
+                Some(change::Body::Set(c)) if crate::ops::valid_set(c) => drop(st.registry.add_set(&s, c.clone())),
                 Some(change::Body::Hosts(l)) if hosts::valid_list(l) => drop(st.registry.add_host_list(&s, l.clone())),
                 Some(change::Body::Invite(i)) if hosts::valid_invite(i) => drop(st.registry.add_invite(&s, i.clone())),
                 Some(change::Body::Registration(r)) if land::valid_home(r) => drop(st.land.add_home(&s, r.clone())),
@@ -2722,5 +2819,21 @@ impl Hub {
         } else {
             self.swap_now(&mut st, r, false);
         }
+    }
+}
+
+/// A shared setting in words, for the op who changed it.
+fn describe_setting(x: &pb::Setting) -> String {
+    let (kind, rest) = x.key.split_once(':').unwrap_or((x.key.as_str(), ""));
+    let name = x.value.split('\t').next().unwrap_or("");
+    match (kind, x.value.is_empty()) {
+        ("ban", true) => "pardoned a player".into(),
+        ("ban", false) => format!("banned {name}"),
+        ("banip", true) => format!("pardoned {rest}"),
+        ("banip", false) => format!("banned {rest}"),
+        ("gamerule", _) => format!("{} = {}", rest.rsplit(':').next().unwrap_or(rest), x.value),
+        ("border", _) => format!("world border of {rest}: {}", x.value),
+        ("spawn", _) => format!("world spawn of {rest}: {}", x.value),
+        _ => format!("{} = {}", x.key, x.value),
     }
 }
