@@ -1,0 +1,120 @@
+syntax = "proto3";
+package dirtblock.v1;
+
+option java_package = "com.merlinlcb.dirtblock.proto";
+option java_multiple_files = true;
+
+// Order: time_ms, then counter, then home_id
+message Stamp { int64 time_ms = 1; uint32 counter = 2; string home_id = 3; }
+
+// Saved, passed along and replayed after a disconnect
+message Change {
+  Stamp stamp = 1;
+  uint64 home_seq = 2;        // Counts up at the home that made it
+  bytes player_id = 3;        // Empty for mobs and machines
+  oneof body {
+    BlockChange block = 4;
+    ItemMove item = 5;
+    PlayerSave player = 6;
+    ChatMessage chat = 7;
+    PlayerHome registration = 8;
+  }
+}
+message BlockChange {
+  string dimension = 1; sint32 x = 2; sint32 y = 3; sint32 z = 4;
+  string old_state = 5; string new_state = 6; bytes block_entity = 7;
+}
+message ItemMove {
+  bytes item_id = 1; string from = 2; string to = 3; bytes item = 4;
+  // For a dropped item ("to" = "ground"): where it is and how it is moving
+  string dimension = 5; double x = 6; double y = 7; double z = 8;
+  double vx = 9; double vy = 10; double vz = 11;
+  int32 pickup_delay = 12; bytes thrower = 13;
+}
+message PlayerSave { bytes data = 1; }
+message ChatMessage {
+  string text = 1;
+  string player_name = 2;     // Shown in chat; player_id stays the identity
+}
+message PlayerHome {
+  bytes player_uuid = 1; string home_id = 2;
+  bytes signature = 3;        // Made by that home's server
+  bool moved = 4;             // True for /reregister
+}
+
+// Sent before a normal shutdown
+message Goodbye { string home_id = 1; }
+
+// Catching up: the highest home_seq held from each home
+message Have { map<string, uint64> seen = 1; }
+message ChunkHash { string dimension = 1; sint32 x = 2; sint32 z = 3; bytes hash = 4; }
+
+// Live only: many per second, never saved
+message PlayerPose {
+  bytes player_id = 1; string dimension = 2;
+  double x = 3; double y = 4; double z = 5;
+  float yaw = 6; float pitch = 7; string pose = 8; uint64 tick = 9;
+  float head_yaw = 10;
+}
+message PlayerAction {
+  bytes player_id = 1; string action = 2;
+  bytes held_item = 3; bytes equipment = 4; uint64 tick = 5;
+}
+// Live only: a player appearing at or leaving a home, with what a mannequin needs
+message PlayerPresence {
+  bytes player_id = 1;
+  string name = 2;
+  bool online = 3;
+  string skin_value = 4;      // Mojang "textures" property, base64
+  string skin_signature = 5;
+  string home_id = 6;         // The home the player is connected to
+}
+message MobState {
+  bytes mob_id = 1; string run_by = 2; string dimension = 3;
+  double x = 4; double y = 5; double z = 6; bytes data = 7; uint64 tick = 8;
+}
+message Hit {
+  bytes hit_id = 1; bytes attacker_id = 2; bytes target_id = 3;
+  float damage = 4; string cause = 5;
+}
+
+// Protected area; released = true removes it
+message Claim {
+  Stamp stamp = 1; string home_id = 2; string dimension = 3;
+  sint32 min_x = 4; sint32 min_z = 5; sint32 max_x = 6; sint32 max_z = 7;
+  bool released = 8; bytes signature = 9;
+}
+
+// Plugins and hosts
+message PluginProposal {
+  bytes proposal_id = 1; string name = 2; string version = 3;
+  bytes jar_sha256 = 4; bytes config_sha256 = 5; uint64 size = 6;
+  string source_url = 7; bool no_share = 8;
+  string proposed_by = 9; int64 expires_at = 10;
+}
+message Host { string home_id = 1; bytes public_key = 2; }
+message HostList { uint64 version = 1; repeated Host hosts = 2; bytes previous_sha256 = 3; }
+message Vote {
+  bytes subject_sha256 = 1;   // Hash of a PluginProposal or HostList
+  uint64 host_list_version = 2;
+  string home_id = 3; bool approve = 4; bytes signature = 5;
+}
+message FileRequest { bytes sha256 = 1; uint64 offset = 2; uint32 length = 3; }
+message FilePiece { bytes sha256 = 1; uint64 offset = 2; bytes data = 3; }
+
+// One frame on any stream, between homes and between a game server and its sync service.
+// Frames are length-prefixed: a 4-byte big-endian length, then the encoded Envelope.
+message Envelope {
+  oneof body {
+    Change change = 1;
+    PlayerPose pose = 2;
+    PlayerAction action = 3;
+    PlayerPresence presence = 4;
+    Goodbye goodbye = 5;
+    Have have = 6;
+    Hello hello = 7;
+  }
+}
+
+// First frame each way on a connection
+message Hello { string home_id = 1; uint32 protocol = 2; }

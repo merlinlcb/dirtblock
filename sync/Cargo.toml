@@ -1,0 +1,19 @@
+[package]
+name = "dirtblock-sync"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+iroh = "1.7"
+prost = "0.14"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+bytes = "1"
+
+[build-dependencies]
+prost-build = "0.14"
+protoc-bin-vendored = "3"

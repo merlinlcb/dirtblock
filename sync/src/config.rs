@@ -1,0 +1,68 @@
+use anyhow::{Context, Result};
+use iroh::SecretKey;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    /// Short human name for this home, e.g. "idaho". Must be unique in the group.
+    pub home_id: String,
+    /// Where the secret key and (later) the change log live.
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
+    /// Local port the Paper plugin connects to (127.0.0.1 only).
+    #[serde(default = "default_port")]
+    pub local_port: u16,
+    /// Public keys of the other homes. Stage 1: a fixed list instead of invites and votes.
+    #[serde(default)]
+    pub peers: Vec<String>,
+    /// Use iroh's public relays and address lookup. Off = direct addresses only (tests on one LAN).
+    #[serde(default = "yes")]
+    pub use_relays: bool,
+    /// Optional direct addresses per peer ("<key>@<ip:port>"), for tests without relays.
+    #[serde(default)]
+    pub direct: Vec<String>,
+    /// UDP port for iroh; 0 = any.
+    #[serde(default)]
+    pub iroh_port: u16,
+}
+
+fn default_data_dir() -> PathBuf {
+    PathBuf::from("dirtblock-data")
+}
+fn default_port() -> u16 {
+    25580
+}
+fn yes() -> bool {
+    true
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let cfg: Config = toml::from_str(&text)?;
+        anyhow::ensure!(!cfg.home_id.is_empty(), "home_id must be set");
+        Ok(cfg)
+    }
+}
+
+/// The home's permanent identity. Created once; its public half is the home's address.
+pub fn load_or_create_key(dir: &Path) -> Result<SecretKey> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("secret.key");
+    if let Ok(bytes) = std::fs::read(&path) {
+        let arr: [u8; 32] = bytes
+            .as_slice()
+            .try_into()
+            .context("secret.key must be 32 bytes")?;
+        return Ok(SecretKey::from_bytes(&arr));
+    }
+    let key = SecretKey::generate();
+    std::fs::write(&path, key.to_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(key)
+}

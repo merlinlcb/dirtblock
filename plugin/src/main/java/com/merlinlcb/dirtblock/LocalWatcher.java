@@ -1,0 +1,224 @@
+package com.merlinlcb.dirtblock;
+
+import com.google.protobuf.ByteString;
+import com.destroystokyo.paper.profile.ProfileProperty;
+import com.merlinlcb.dirtblock.proto.BlockChange;
+import com.merlinlcb.dirtblock.proto.Change;
+import com.merlinlcb.dirtblock.proto.ChatMessage;
+import com.merlinlcb.dirtblock.proto.Envelope;
+import com.merlinlcb.dirtblock.proto.PlayerAction;
+import com.merlinlcb.dirtblock.proto.PlayerPose;
+import com.merlinlcb.dirtblock.proto.PlayerPresence;
+import io.papermc.paper.event.player.AsyncChatEvent;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.BlockState;
+import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockMultiPlaceEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.player.PlayerAnimationEvent;
+import org.bukkit.event.player.PlayerAnimationType;
+import org.bukkit.event.player.PlayerBucketEmptyEvent;
+import org.bukkit.event.player.PlayerBucketFillEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.inventory.EntityEquipment;
+import org.bukkit.inventory.ItemStack;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+/** Watches what happens at this home and sends it to the sync service. */
+final class LocalWatcher implements Listener {
+    private static final BlockFace[] AROUND = {
+            BlockFace.SELF, BlockFace.UP, BlockFace.DOWN,
+            BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST};
+
+    private final DirtblockPlugin plugin;
+    private final Map<UUID, PlayerPose> lastPose = new HashMap<>();
+    private final Map<UUID, ByteString> lastGear = new HashMap<>();
+    /** Blocks touched this tick and their state before, checked next tick. */
+    private final Map<Block, String> touched = new LinkedHashMap<>();
+    private boolean checkScheduled;
+
+    LocalWatcher(DirtblockPlugin plugin) {
+        this.plugin = plugin;
+    }
+
+    // ---- players ------------------------------------------------------------------------
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onJoin(PlayerJoinEvent e) {
+        plugin.remote().localJoined(e.getPlayer().getUniqueId());
+        sendPresence(e.getPlayer(), true);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onQuit(PlayerQuitEvent e) {
+        UUID id = e.getPlayer().getUniqueId();
+        sendPresence(e.getPlayer(), false);
+        lastPose.remove(id);
+        lastGear.remove(id);
+    }
+
+    void sendPresence(Player p, boolean online) {
+        PlayerPresence.Builder b = PlayerPresence.newBuilder()
+                .setPlayerId(Ids.bytes(p.getUniqueId()))
+                .setName(p.getName())
+                .setOnline(online);
+        for (ProfileProperty prop : p.getPlayerProfile().getProperties()) {
+            if (prop.getName().equals("textures")) {
+                b.setSkinValue(prop.getValue());
+                if (prop.getSignature() != null) b.setSkinSignature(prop.getSignature());
+            }
+        }
+        plugin.link().send(Envelope.newBuilder().setPresence(b).build(), true);
+        if (online) {
+            // Make the next tick send pose and gear even if nothing changed.
+            lastPose.remove(p.getUniqueId());
+            lastGear.remove(p.getUniqueId());
+        }
+    }
+
+    /** After the sync link (re)connects: announce everyone again. */
+    void resendAll() {
+        for (Player p : Bukkit.getOnlinePlayers()) sendPresence(p, true);
+    }
+
+    /** Every tick: send poses that changed, plus everyone every 2 seconds so new homes catch up. */
+    void tick(long tick) {
+        boolean refresh = tick % 40 == 0;
+        boolean gear = tick % 5 == 0;
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            UUID id = p.getUniqueId();
+            Location l = p.getLocation();
+            PlayerPose pose = PlayerPose.newBuilder()
+                    .setPlayerId(Ids.bytes(id))
+                    .setDimension(Ids.dimension(l.getWorld()))
+                    .setX(l.getX()).setY(l.getY()).setZ(l.getZ())
+                    .setYaw(p.getBodyYaw()).setHeadYaw(l.getYaw()).setPitch(l.getPitch())
+                    .setPose(p.getPose().name())
+                    .build();
+            PlayerPose prev = lastPose.get(id);
+            if (refresh || prev == null || !pose.equals(prev)) {
+                lastPose.put(id, pose);
+                plugin.link().send(Envelope.newBuilder().setPose(pose.toBuilder().setTick(tick)).build(), true);
+            }
+            if (gear) {
+                ByteString items = gearOf(p);
+                if (refresh || !items.equals(lastGear.get(id))) {
+                    lastGear.put(id, items);
+                    plugin.link().send(Envelope.newBuilder().setAction(PlayerAction.newBuilder()
+                            .setPlayerId(Ids.bytes(id)).setAction("equipment")
+                            .setEquipment(items).setTick(tick)).build(), true);
+                }
+            }
+        }
+    }
+
+    private static ByteString gearOf(Player p) {
+        EntityEquipment eq = p.getEquipment();
+        ItemStack[] items = {eq.getItemInMainHand(), eq.getItemInOffHand(),
+                eq.getHelmet(), eq.getChestplate(), eq.getLeggings(), eq.getBoots()};
+        for (int i = 0; i < items.length; i++) if (items[i] == null) items[i] = ItemStack.empty();
+        return ByteString.copyFrom(ItemStack.serializeItemsAsBytes(items));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onSwing(PlayerAnimationEvent e) {
+        String action = e.getAnimationType() == PlayerAnimationType.OFF_ARM_SWING ? "swing_off" : "swing";
+        plugin.link().send(Envelope.newBuilder().setAction(PlayerAction.newBuilder()
+                .setPlayerId(Ids.bytes(e.getPlayer().getUniqueId())).setAction(action)
+                .setTick(Bukkit.getCurrentTick())).build(), true);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onChat(AsyncChatEvent e) {
+        String text = PlainTextComponentSerializer.plainText().serialize(e.message());
+        sendChat(e.getPlayer().getUniqueId(), e.getPlayer().getName(), text);
+    }
+
+    void sendChat(UUID id, String name, String text) {
+        Change.Builder c = Change.newBuilder()
+                .setChat(ChatMessage.newBuilder().setText(text).setPlayerName(name));
+        if (id != null) c.setPlayerId(Ids.bytes(id));
+        plugin.link().send(Envelope.newBuilder().setChange(c).build(), false);
+    }
+
+    /** Remote players can't be hurt here: they are only pictures of someone elsewhere. */
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onDamage(EntityDamageEvent e) {
+        if (e.getEntity().getScoreboardTags().contains(RemotePlayers.TAG)) e.setCancelled(true);
+    }
+
+    // ---- blocks -------------------------------------------------------------------------
+    // Each event notes the block and its neighbours as they were; next tick, whatever differs
+    // is sent. That catches both halves of doors and beds and the shapes of fences and panes.
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPlace(BlockPlaceEvent e) {
+        if (e instanceof BlockMultiPlaceEvent m) {
+            for (BlockState s : m.getReplacedBlockStates()) touch(s.getBlock(), s.getBlockData().getAsString());
+        } else {
+            touch(e.getBlock(), e.getBlockReplacedState().getBlockData().getAsString());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBreak(BlockBreakEvent e) {
+        touch(e.getBlock(), null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBucketEmpty(PlayerBucketEmptyEvent e) {
+        touch(e.getBlock(), null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBucketFill(PlayerBucketFillEvent e) {
+        touch(e.getBlock(), null);
+    }
+
+    /** Note a block (and its neighbours) before it changes. before = null reads it now. */
+    void touch(Block b, String before) {
+        for (BlockFace f : AROUND) {
+            Block n = b.getRelative(f);
+            String was = (f == BlockFace.SELF && before != null) ? before : n.getBlockData().getAsString();
+            touched.putIfAbsent(n, was);
+        }
+        if (!checkScheduled) {
+            checkScheduled = true;
+            Bukkit.getScheduler().runTask(plugin, this::sendTouched);
+        }
+    }
+
+    private void sendTouched() {
+        checkScheduled = false;
+        List<Map.Entry<Block, String>> list = new ArrayList<>(touched.entrySet());
+        touched.clear();
+        for (Map.Entry<Block, String> e : list) {
+            Block b = e.getKey();
+            String now = b.getBlockData().getAsString();
+            if (now.equals(e.getValue())) continue;
+            BlockChange bc = BlockChange.newBuilder()
+                    .setDimension(Ids.dimension(b.getWorld()))
+                    .setX(b.getX()).setY(b.getY()).setZ(b.getZ())
+                    .setOldState(e.getValue()).setNewState(now)
+                    .build();
+            if (plugin.debug) plugin.getLogger().info("sending " + bc.getX() + " " + bc.getY() + " " + bc.getZ() + " " + now);
+            plugin.link().send(Envelope.newBuilder().setChange(Change.newBuilder().setBlock(bc)).build(), false);
+        }
+    }
+}

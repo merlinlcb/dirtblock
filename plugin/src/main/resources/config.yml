@@ -1,0 +1,8 @@
+# Port of this home's dirtblock-sync service (its local_port), on 127.0.0.1.
+sync-port: 25580
+
+# Log every change sent and received.
+debug: false
+
+# TEST ONLY: let this home run with online-mode=false (one account testing). Never for real play.
+allow-offline-mode-for-testing: false
