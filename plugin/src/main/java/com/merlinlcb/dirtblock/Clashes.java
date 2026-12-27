@@ -176,7 +176,10 @@ final class Clashes implements Listener {
 
     private void discard(List<UUID> drops, Block b) {
         for (UUID id : drops) {
-            if (id != null && !plugin.items().discard(id)) {
+            if (id == null) continue;
+            if (plugin.items().discard(id)) {
+                if (plugin.debug) plugin.getLogger().info("Removed duplicate drop " + id + " from " + b.getX() + " " + b.getY() + " " + b.getZ());
+            } else {
                 plugin.getLogger().info("Duplicate drop " + id + " from " + b.getX() + " " + b.getY() + " " + b.getZ()
                         + " was already picked up; both keep it.");
             }

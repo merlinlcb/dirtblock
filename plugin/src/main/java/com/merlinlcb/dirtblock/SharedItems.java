@@ -55,6 +55,8 @@ final class SharedItems implements Listener {
     };
 
     private Path goneFile;
+    /** Drops removed as duplicates, so a second clash on the same block does not report them as taken. */
+    private final java.util.Set<UUID> discarded = new java.util.HashSet<>();
 
     /** The taken list survives restarts: a saved copy can sit in an unloaded chunk for days. */
     void loadGone(Path file) {
@@ -184,8 +186,10 @@ final class SharedItems implements Listener {
      * it was already taken, in which case whoever has it keeps it.
      */
     boolean discard(UUID id) {
+        if (discarded.contains(id)) return true; // already removed by an earlier clash
         if (gone.containsKey(id)) return false;
         gone.put(id, true);
+        discarded.add(id);
         Item here = byId.remove(id);
         if (here != null && here.isValid()) here.remove();
         return true;
