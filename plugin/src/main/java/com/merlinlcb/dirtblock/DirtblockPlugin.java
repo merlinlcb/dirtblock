@@ -32,6 +32,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private BlockStamps stamps;
     private Clashes clashes;
     private ChunkChecker checker;
+    private PluginVotes votes;
     private volatile boolean reconnected;
     private boolean wasConnected;
     boolean debug;
@@ -78,6 +79,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         getServer().getPluginManager().registerEvents(clashes, this);
         getServer().getPluginManager().registerEvents(watcher, this);
         getServer().getPluginManager().registerEvents(items, this);
+        votes = new PluginVotes(this);
+        getServer().getPluginManager().registerEvents(votes, this);
         getServer().getPluginManager().registerEvents(this, this);
         Bukkit.getScheduler().runTaskTimer(this, this::tick, 1L, 1L);
         link.start();
@@ -89,6 +92,9 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             if (watcher != null) {
                 for (Player p : Bukkit.getOnlinePlayers()) watcher.sendPresence(p, false);
             }
+            // Tells the sync service this is a clean stop: approved plugins are installed now.
+            link.send(Envelope.newBuilder().setGoodbye(com.merlinlcb.dirtblock.proto.Goodbye.newBuilder()
+                    .setHomeId(hlc.homeId())).build(), true); // never spooled: a stale one would hide a crash
             link.flush(1000);
             link.stop();
         }
@@ -121,6 +127,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             reconnected = false;
             watcher.resendAll();
             world.linkUp();
+            votes.linkUp();
         }
         Envelope env;
         int n = 0;
@@ -147,6 +154,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             case HELLO -> hlc.setHomeId(env.getHello().getHomeId());
             case CHECK -> checker.receive(env.getCheck());
             case SECTIONS -> checker.receive(env.getSections());
+            case NOTICE -> votes.receive(env.getNotice());
             default -> {}
         }
     }
@@ -244,6 +252,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 watcher.sendChat(id, sender.getName(), text);
                 getServer().sendMessage(Component.text("<" + sender.getName() + "> " + text));
             }
+            case "propose", "vote", "plugins" -> { return votes.command(sender, sub, args); }
             default -> { return false; }
         }
         return true;

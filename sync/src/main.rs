@@ -7,11 +7,14 @@
 //! - Live frames (poses, actions, presence) go to direct peers only and are never saved.
 
 mod config;
+mod files;
 mod frame;
 mod hlc;
 mod hub;
+mod install;
 mod local;
 mod peers;
+mod plugins;
 mod store;
 
 #[allow(dead_code)]
@@ -55,7 +58,33 @@ async fn main() -> Result<()> {
 async fn run(cfg: config::Config) -> Result<()> {
     let key = config::load_or_create_key(&cfg.data_dir)?;
     let store = store::Store::open(&cfg.data_dir)?;
-    let hub = hub::Hub::new(cfg.home_id.clone(), store);
+    let mut hosts = vec![key.public()];
+    for p in &cfg.peers {
+        hosts.push(p.trim().parse().with_context(|| format!("bad peer key {p:?}"))?);
+    }
+    let files = std::sync::Arc::new(files::Files::open(&cfg.data_dir)?);
+    let source = {
+        let files = files.clone();
+        let propose = cfg.game_dir.as_ref().map(|g| g.join("plugins").join("Dirtblock").join("propose"));
+        Box::new(move |i: &install::Inst| {
+            let mut h = [0u8; 32];
+            for (k, b) in h.iter_mut().enumerate() {
+                *b = u8::from_str_radix(i.sha.get(k * 2..k * 2 + 2)?, 16).ok()?;
+            }
+            let jar = install::find_by_hash(&files, propose.as_deref(), &h)?;
+            let config = (i.config_sha.len() == 64).then(|| files.dir_path(&i.config_sha));
+            Some((jar, config))
+        }) as install::Source
+    };
+    let mut installer = install::Installer::open(
+        &cfg.data_dir,
+        cfg.game_dir.clone(),
+        cfg.skip_plugins.clone(),
+        std::time::Duration::from_secs(cfg.startup_timeout_secs),
+        source,
+    );
+    installer.verify_current();
+    let hub = hub::Hub::new(cfg.home_id.clone(), store, key.clone(), hosts, files, installer);
     let endpoint = peers::bind(key, &cfg).await?;
     tracing::info!(home = %cfg.home_id, id = %endpoint.id(), port = cfg.local_port, "sync service up");
 

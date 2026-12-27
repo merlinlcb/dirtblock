@@ -20,6 +20,8 @@ message Change {
     PlayerHome registration = 8;
     WorldClock clock = 9;
     Weather weather = 10;
+    PluginProposal proposal = 11;
+    Vote vote = 12;
   }
 }
 // The day clock: from set_at_ms on, the time is full_time plus one tick per 50 ms of wall time.
@@ -102,7 +104,13 @@ message PluginProposal {
   bytes proposal_id = 1; string name = 2; string version = 3;
   bytes jar_sha256 = 4; bytes config_sha256 = 5; uint64 size = 6;
   string source_url = 7; bool no_share = 8;
-  string proposed_by = 9; int64 expires_at = 10;
+  string proposed_by = 9;     // Home id
+  int64 expires_at = 10;      // Votes stamped after this do not count (7 days after proposing)
+  bytes proposer_key = 11;    // The proposing home's public key
+  bytes signature = 12;       // That home's signature over "dirtblock-proposal/1" + subject
+  bool remove = 13;           // Take the plugin called `name` away instead of installing a file
+  string player_name = 14;    // Who proposed it, for showing
+  bytes player_uuid = 15;
 }
 message Host { string home_id = 1; bytes public_key = 2; }
 message HostList { uint64 version = 1; repeated Host hosts = 2; bytes previous_sha256 = 3; }
@@ -110,6 +118,9 @@ message Vote {
   bytes subject_sha256 = 1;   // Hash of a PluginProposal or HostList
   uint64 host_list_version = 2;
   string home_id = 3; bool approve = 4; bytes signature = 5;
+  bytes host_key = 6;         // The voting home's public key, which made the signature
+  bytes player_uuid = 7;      // The opped player who cast it; the home signs for them
+  string player_name = 8;
 }
 message FileRequest { bytes sha256 = 1; uint64 offset = 2; uint32 length = 3; }
 message FilePiece { bytes sha256 = 1; uint64 offset = 2; bytes data = 3; }
@@ -127,6 +138,8 @@ message Envelope {
     Hello hello = 7;
     ChunkCheck check = 8;
     ChunkSections sections = 9;
+    PluginRequest request = 10;   // Game server to its own sync service only
+    PluginNotice notice = 11;     // Sync service to its own game server only
   }
 }
 
@@ -171,3 +184,17 @@ message BlockStamp {
   bytes player = 5;                   // Who placed it here, if a player at this home did: refunded if it loses
   repeated bytes drops = 6;           // What breaking it here dropped: removed if another home broke it first
 }
+
+// A command from the game server about plugins.
+//   propose: path = the jar (or, with remove, empty), name/version read from it, flag = no-share
+//   vote:    arg = proposal id prefix, flag = approve
+//   list:    show proposals and what is installed here
+//   ready:   the server finished starting (all plugins enabled)
+message PluginRequest {
+  string kind = 1; string arg = 2; bool flag = 3;
+  bytes player_uuid = 4; string player_name = 5;
+  uint32 request_id = 6; string path = 7; string name = 8; string version = 9;
+  bool remove = 10;
+}
+// Lines for the player who asked (request_id), or for every op (request_id 0)
+message PluginNotice { uint32 request_id = 1; repeated string lines = 2; }

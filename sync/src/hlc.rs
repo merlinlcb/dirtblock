@@ -13,7 +13,7 @@ pub struct Hlc {
 /// How far ahead of our clock a remote stamp may be before we warn (spec: 5-minute test).
 pub const SKEW_WARN_MS: i64 = 60_000;
 
-fn wall_ms() -> i64 {
+pub fn wall_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

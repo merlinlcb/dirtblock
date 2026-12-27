@@ -89,6 +89,32 @@ cd plugin && ./gradlew build              # plugin/build/libs/dirtblock-0.1.0.ja
 `/dirtblock status` shows whether the server is linked and who is playing at other homes.
 `/dirtblock getblock|setblock|drop|say` are test helpers.
 
+## Plugins by vote
+
+Every home runs the same extra plugins. A plugin goes in or out only by a vote of the hosts.
+
+- Put the jar in `plugins/Dirtblock/propose/` and run `/dirtblock propose <file.jar>` (an op).
+  Add `noshare` to keep the file off the network: each home then supplies its own copy with the
+  same hash. An optional `<file.jar>.config.yml` next to it is installed as the plugin's config.
+- `/dirtblock propose remove <name>` proposes taking one out.
+- `/dirtblock vote <id> yes|no` votes for this home. `/dirtblock plugins` lists proposals and
+  what is installed here. `/dirtblock plugins retry <id>` tries again a plugin that crashed here.
+- From the console add `as <player>`, naming an op.
+- A proposal passes with a yes from a majority of homes (this home plus its `peers`), cast by at
+  least two different opped players, within 7 days. The proposing home votes yes. A later vote
+  from a home replaces its earlier one.
+- Proposals and votes are signed with the home's key, travel in the change log and are counted
+  the same way at every home. A forged or altered one is dropped.
+- Files come from any home that has them and are checked against the proposal's SHA-256; a
+  home that sends an altered copy is skipped.
+- To install, set `game_dir` in `dirtblock-sync.toml` to the Paper server's folder. Approved
+  plugins are installed when the server stops cleanly, as `plugins/voted-<name>-<hash>.jar`;
+  any other `voted-*.jar` is removed, and altered ones are put back when the sync service starts.
+- If the server crashes while starting, or within 10 minutes of starting, after a change, the
+  sync service puts back the previous plugins and tells the ops. Only that home goes back.
+  `startup_timeout_secs` (default 300) is how long a start may stay quiet before it counts as
+  failed. `skip_plugins = ["Name"]` leaves a plugin out at this home.
+
 ## Not in stage 1
 
 - Host votes on long-split clashes (flagged and logged today; the later change stays).

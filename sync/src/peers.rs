@@ -70,6 +70,7 @@ pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
         next_link: Arc::new(std::sync::atomic::AtomicU64::new(1)),
     };
 
+    tokio::spawn(fetch_loop(net.clone()));
     let me = endpoint.id();
     for peer in net.allowed.iter().copied() {
         let first = me.as_bytes() < peer.as_bytes();
@@ -215,8 +216,29 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> 
     let a = conn.accept_uni().await?;
     let b = conn.accept_uni().await?;
 
+    // Two-way streams: a peer asking for a plugin file.
+    let files = async {
+        loop {
+            let (send, mut recv) = conn.accept_bi().await?;
+            let hub = net.hub.clone();
+            tokio::spawn(async move {
+                let mut tag = [0u8; 1];
+                if tokio::io::AsyncReadExt::read_exact(&mut recv, &mut tag).await.is_err() || tag[0] != crate::files::REQUEST_TAG {
+                    return;
+                }
+                let h2 = hub.clone();
+                if let Err(e) = hub.files.serve(send, recv, move |h| h2.shareable(h)).await {
+                    tracing::debug!(%peer, "sending a file failed: {e:#}");
+                }
+            });
+        }
+        #[allow(unreachable_code)]
+        anyhow::Ok(())
+    };
+
     let result = tokio::select! {
         r = writer => r,
+        r = files => r,
         r = reader(a) => r,
         r = reader(b) => r,
         e = conn.closed() => Err(anyhow::anyhow!("closed: {e}")),
@@ -229,4 +251,58 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> 
         }
     }
     result
+}
+
+/// Fetch the plugin files this home lacks, from any linked home. A peer that sends a copy with
+/// the wrong hash is passed over for that file, and the next one is asked.
+async fn fetch_loop(net: Net) {
+    let mut bad: HashMap<crate::plugins::Hash, HashSet<EndpointId>> = HashMap::new();
+    let mut turn = 0usize;
+    loop {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        net.hub.watch_plugins();
+        let wanted = net.hub.missing_files();
+        if wanted.is_empty() {
+            continue;
+        }
+        let mut links: Vec<(EndpointId, Connection)> =
+            net.links.lock().unwrap().iter().map(|(k, (_, c))| (*k, c.clone())).collect();
+        if links.is_empty() {
+            continue;
+        }
+        links.sort_by_key(|(k, _)| *k.as_bytes());
+        turn = turn.wrapping_add(1);
+        let n = links.len();
+        links.rotate_left(turn % n);
+        for (h, max) in wanted {
+            let skip = bad.entry(h).or_default();
+            if links.iter().all(|(k, _)| skip.contains(k)) {
+                skip.clear(); // every home sent a bad copy: start over rather than give up
+            }
+            for (peer, conn) in &links {
+                if skip.contains(peer) {
+                    continue;
+                }
+                let short = crate::plugins::short(&h);
+                match net.hub.files.fetch(conn, &h, max).await {
+                    Ok(true) => {
+                        tracing::info!(%peer, file = %short, "fetched a plugin file");
+                        bad.remove(&h);
+                        break;
+                    }
+                    Ok(false) => continue,
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        tracing::warn!(%peer, file = %short, "fetching a plugin file failed: {msg}");
+                        if msg.contains("mismatch") || msg.contains("larger") {
+                            skip.insert(*peer);
+                            net.hub.file_note(format!("A home sent an altered copy of plugin file {short}; it was deleted and another home will be asked."));
+                        }
+                        // A dropped transfer resumes from the same peer next time round.
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }

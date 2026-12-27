@@ -25,6 +25,19 @@ pub struct Config {
     /// UDP port for iroh; 0 = any.
     #[serde(default)]
     pub iroh_port: u16,
+    /// The game server's folder (holding `plugins/`). Set it to install approved plugins there.
+    #[serde(default)]
+    pub game_dir: Option<PathBuf>,
+    /// Approved plugins this host does not want on its own machine, by name.
+    #[serde(default)]
+    pub skip_plugins: Vec<String>,
+    /// A start that writes nothing to the server log for this long without finishing has failed.
+    #[serde(default = "default_startup_timeout")]
+    pub startup_timeout_secs: u64,
+}
+
+fn default_startup_timeout() -> u64 {
+    300
 }
 
 fn default_data_dir() -> PathBuf {
