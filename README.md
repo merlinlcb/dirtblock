@@ -10,7 +10,10 @@ Players at other homes appear as Mannequins with their name and skin.
 
 Items on the ground are shared too: a dropped item appears at every home, and whoever picks it up
 first takes it. Two players grabbing the same item at the same moment can both keep it; that rare
-duplicate is the price of no waiting.
+duplicate is the price of no waiting. Drops lying together merge into one stack the same way at
+every home: into the bigger stack, or with equal stacks into a fixed one of the two. If a player
+at another home picked up one of them before it merged, the pickup stands and the merged stack
+gives those items back (merge.sh).
 
 **The world itself.** Blocks the world changes on its own at one home are shared too:
 explosions, fire, melting and freezing, falling sand, endermen, trampled farmland and pistons.
@@ -33,17 +36,22 @@ during a split), every home settles it the same way, so all of them end up with 
   its own changes and keeps each block's last stamp inside the chunk, so an older change that
   arrives late, twice or out of order never undoes a newer one.
 - Both versions are saved in `plugins/Dirtblock/clashes.log`. `/dirtblock clashes` lists the
-  latest; `/dirtblock restore <n> kept|lost` puts either version back at every home.
+  latest; `/dirtblock restore <name> kept|lost` puts either version back at every home. A clash's
+  name is 7 letters and digits (such as `#xdd5cgg`), worked out from the block and the two changes,
+  so every home gives the same clash the same name. If a side changes the block again during the
+  split, the record is updated in place (the log says which name it was) rather than logged
+  again, so each home ends with one record per clash, the same at all of them.
 - A player whose placed block lost gets the block back (on their next join if they are offline).
 - If two homes broke the same block, the earlier break's drop counts and the later one is
   removed, unless it was already picked up; then both keep it and the server log says so.
 - If the older of the two changes is a week or more old (both sides of a long split changed the
   block), the clash is flagged for the hosts and ops are told. The later change stays meanwhile.
-  `/dirtblock restore <n> lost` on a flagged clash does not put the block back at once: it
+  `/dirtblock restore <name> lost` on a flagged clash does not put the block back at once: it
   proposes it, and the hosts vote with `/dirtblock vote <id> yes|no` (a majority of hosts within
   7 days; one opped player is enough). When it passes, the home that proposed it puts the block
   back, but only if nothing has changed that block since the proposal; otherwise the newer change
-  stays. Clashes from shorter splits still restore at once.
+  stays. If the proposing home is away, any other home does it 30 seconds later
+  (`clash-backup-seconds`). Clashes from shorter splits still restore at once.
 
 **Chunk checks.** Homes also compare chunks now and then: the chunks around their players, in
 turn, and any chunk changed here about three seconds after the change. Each check carries a short
@@ -80,13 +88,19 @@ To undo griefing, use `/dirtblock rollback <backup> <radius> [x z [world]]` inst
 leaves out x z to use where they stand; `<backup>` is `latest`, a file name, or part of one such
 as a date). It reads that square, up to 64 blocks out and the full height, from the backup's
 region files and puts back every block that differs, as new changes made here, so every home
-gets them. Blocks only: chest contents and sign text are not put back. Natural changes since the
-backup (grass gone to dirt under a block, crops grown) are put back too. `/dirtblock rollback`
+gets them. Chest, barrel and furnace contents, sign text and other block contents are put back
+too, and so are mobs and things that are gone (a killed pet, a stolen armour stand), but a mob
+only where this home runs its chunk: the message counts the others, and a rollback at the home
+that runs them puts those back. Items on the ground, players and projectiles are not. Chunks the
+game saved in its rare over-size `.mcc` files are read as well. Natural changes since the
+backup (grass gone to dirt under a block, crops grown) are put back too (`.test/e2e/rollback.sh`). `/dirtblock rollback`
 alone lists the backups. The sync service's data folder (its key, which is the home's address, and the change log)
 is not in the zip: copy its `data_dir` somewhere safe once, and again after joining.
 
-**Player counts.** The server list counts and names the players at every home. The tab list's
-footer shows who is playing at the other homes.
+**Player counts.** The server list counts and names the players at every home. Players at the
+other homes are tab-list entries, with their skin and their home in gray after the name, and the
+footer names them too (`.test/e2e/tablist.sh`). A remote player shows in the world wherever this
+home has the chunk loaded, and appears as soon as a chunk loads (a player walking up to them).
 
 ## Parts
 
@@ -138,14 +152,17 @@ list changes only by a vote of the hosts.
 
 - `/dirtblock invite` (an op; from the console add `as <player>`) makes a one-use code, good for
   24 hours. It names this home and up to two other linked hosts, with their addresses from
-  `announce`, so the new home knows where to call. The code is up to about 200 letters; click
-  the "Join code" line in chat to copy it.
+  `announce` (one IPv4 and one IPv6 address each), so the new home knows where to call. The code
+  is a few hundred letters at most; click the "Join code" line in chat to copy it.
 - The new home is set up as in "Run one home" with an empty `peers` and the same world, then runs
   `/dirtblock join <code>` on its console. It asks the hosts in the code; they check the invite
   and propose a host list with the new home added. The inviting home votes yes by itself.
 - The other hosts vote with `/dirtblock vote <id> yes|no`. Once more than half of the hosts say
   yes, the new home gets the whole host history, links to every host and catches up on the
   world.
+- Votes are counted in stamp order, the same at every home. If two lists are open at once and a
+  vote arrives late with an earlier stamp that changes which list won, a home that applied the
+  other list switches to the winner (the server log says so).
 - `/dirtblock unhost <home>` proposes a list without that home; it needs the same majority. A
   removed home is cut off by the others. A home cannot remove itself.
 - `/dirtblock hosts` lists the hosts (this home, linked, not linked), open proposals, and a join
@@ -194,8 +211,12 @@ this many out, put this many in", not as "make it look like this", so two player
 chest at two homes both get their way.
 
 - **Two players take the same items.** The take with the later stamp loses. Its home takes the
-  copy back from that player if they still have it; if they don't (or are offline), both keep it.
-  Either way the case is written to `plugins/Dirtblock/dupes.log`.
+  copy back from that player if they still have it, or from their save if they are offline
+  (logged as `removed`). If they are playing at another home just then, or have used the items,
+  both keep them (`kept`). Either way the case is written to `plugins/Dirtblock/dupes.log`. If
+  the items were already gone and no take here is on record (a hopper may have moved them),
+  it is logged as `missing`, not as a copy. Recent takes are kept on disk
+  (`container-takes.txt`, `drop-takes.txt`, 30 minutes), so this still works after a crash.
 - **Two players fill the same space.** The earlier put stays. Items from the later put that no
   longer fit go back to the player who put them in, or drop on top of the container.
 - **A chest broken at another home** is removed here without spilling: the home where it was
@@ -205,7 +226,7 @@ chest at two homes both get their way.
   difference is logged as `kept` or `lost` in `dupes.log`.
 
 **`dupes.log`** has one tab-separated line per case: time (ms), outcome (`removed`, `kept`,
-`returned`, `dropped`, `lost`), count, item, where, who, and what happened. `/dirtblock dupes`
+`missing`, `returned`, `dropped`, `lost`), count, item, where, who, and what happened. `/dirtblock dupes`
 shows the latest.
 
 **Block data.** Banner patterns, skull owners, spawner settings, beacon effects, lectern pages,
@@ -237,7 +258,8 @@ online at only one home at a time; a second login elsewhere is refused.
 
 `.test/e2e/items.sh <cycles>` runs two homes, moves items around six chests at both at once and
 kills game servers and sync services at random. It checks that both homes end with the same
-chests and that every item gained or lost is in `dupes.log`.
+chests and that every item gained or lost is in `dupes.log`. `.test/e2e/takes.sh` checks a copy
+taken back from an offline player's save after a crash, and one kept by a player at another home.
 
 **Upgrade the game plugin and the sync service together.** The sync service drops fields it does
 not know, so an older one would silently strip new kinds of change.
@@ -248,17 +270,35 @@ not know, so an older one would silently strip new kinds of change.
 That home runs its mobs, crops and machines; every other home copies the result. Every home works
 this out from the player positions it already has, so there is no vote. Control moves only when
 another player is at least 16 blocks closer, so it doesn't flip back and forth. With nobody near,
-the live home whose id sorts first runs the chunk. A home that goes quiet for 10 seconds (crashed,
-or its link dropped) is left out, and the next nearest home continues from the last state it
-received. `/dirtblock runner <cx> <cz>` shows who runs a chunk.
+the live home whose id sorts first runs the chunk. If two homes both claim a chunk for a moment,
+the one with a player near keeps it (with players near both, the id that sorts first). A home whose game server stops (its sync service says so) or whose link
+drops (about four seconds without an answer) is left out at once, one that goes quiet for 10
+seconds is left out too, and the next nearest home continues from the last state it received. `/dirtblock runner <cx> <cz>` shows who runs a chunk.
 
 **Mobs.** Other homes hold frozen copies with the same id (no AI, no damage, no drops) that follow
 the runner: position, look and health several times a second, and the whole mob now and then. A
 mob that walks into a chunk another home runs is handed over whole. A mob that died, or that the
 runner no longer has, is removed at the others. Mobs that spawn at a home that doesn't run their
-chunk are handed to the runner rather than kept. A home that just took over a chunk, or just
-loaded it, waits about three seconds before its mobs move, so it does not act on stale copies.
-`/dirtblock mobs` lists the mobs near anchors and players.
+chunk are handed to the runner rather than kept. A home that just took over a chunk carries on
+as soon as the last runner sends its final list (within a second). When a home's game server
+crashes, its sync service tells the others and they carry on within a second; when the whole home
+vanishes (power, network), the link times out in about four seconds and they carry on at once
+(`.test/e2e/vanish.sh`). A chunk that was just loaded waits about three seconds so it does not act
+on stale copies.
+The whole copy that comes now and then also brings over what a copy holds, wears and sells
+(donkey chests, armour, villager trades) and how it looks (name tag, age, saddle, sheared wool and
+colour, collar, tamed and sitting, villager job and level), and a player closing a mob's inventory or trade screen
+at any home sends it whole at once. `/dirtblock mobs` lists the mobs and things near anchors and
+players.
+
+**Things.** Item frames, paintings, armor stands, boats, minecarts (with their chests, hoppers
+and furnaces) and XP orbs are shared like mobs: the chunk's runner holds the real one, the others
+hold still copies that never fall, roll or pull in items. A player at a copy's home who puts an
+item in a frame, turns it, dresses a stand or fills a minecart chest sends the thing whole, and
+the runner takes that version. Breaking a copy or picking up a copy orb happens at the player's
+home (drops land there) and removes the real one at the runner. A player who gets into a boat or
+minecart moves it from their own home, whoever runs the chunk; it goes back to the runner when they
+get out. `.test/e2e/entities.sh` checks each of these, a handover, and a restart.
 
 **Combat.** Hits are decided by the target's home: a player's own home, or the home running the
 mob. The attacker sees the hurt flash at once; damage, knockback, drops and death come from the
@@ -268,8 +308,18 @@ mannequin, and the damage reaches the player through their home.
 **Crops and machines.** Growth, spreading, leaf decay, farmland drying, ice and snow, fire spread,
 pistons, dispensers, hoppers, furnaces, brewing stands and crafters run only at the chunk's
 runner. Other homes cancel them and copy the blocks and container contents that result, so a farm
-or a hopper chain gives the same result everywhere and nothing is moved twice. Bonemeal and other
+or a hopper chain gives the same result everywhere and nothing is moved twice. Machine moves go
+out at most once a second for each container, as one change holding all of them, so a busy sorter
+does not store a change per item (hopperdup.sh); a player opening the container, or the block
+changing, sends what is held back first. Bonemeal and other
 things a player does always happen at that player's home.
+
+**Computed at every home, by design.** Flowing water and lava, redstone wiring, repeaters,
+comparators, observers, doors and trapdoors are worked out by each home's game from the same
+blocks, so they come out the same without being sent: what is shared is what they rest on (fluid
+sources, levers, buttons, blocks placed or broken). Chunk checks leave flowing fluid and redstone
+power out for this reason. Only what moves or makes items (the machines above) runs at the
+runner alone, since two homes doing it would double the result.
 
 `.test/e2e/mobs.sh` runs two homes with anchors (fake players) and checks: copies follow the
 runner, a mob spawned at the other home is handed over, control moves to the closer player, a hit
@@ -311,6 +361,17 @@ On one desktop, a run with the defaults (32 drop-outs in 150 seconds) measured: 
 changes stored in 4 ms or less (p95) at 5 homes, at 25 and after the drop-outs; changes from other
 homes arriving in about 50 ms (p95); ticks under 1 ms throughout; all five worlds and all 25 change
 logs identical at the end.
+
+**Trimming the change log.** Once a day (`compact_every_hours` in the sync service's config, 0
+for never) each home rewrites its `changes.log` without the changes later ones replaced: a block
+changed again (unless sign text or chest contents came in between), older sign text, older player
+saves. A change is trimmed only when every host holds both it and the one that replaced it; homes
+say what they hold every `have_report_secs` (300). A host not heard from at all holds trimming
+back, and one gone over a week (the long-split limit) no longer does. A trimmed change stays as a
+stub of about 80 bytes (its stamp and number), so every home's count of what it holds still adds
+up. Chest contents (stored as differences) and votes, host lists, invites, claims and homes are
+never trimmed. `/dirtblock compact` trims now and says how much it saved
+(`.test/e2e/compact.sh`; the design and what is left are in [docs/compaction.md](docs/compaction.md)).
 
 ## Maintenance mode
 
@@ -357,8 +418,8 @@ wins. `/dirtblock homeof <player>` shows a player's home.
 **Moving home.** A player types `/reregister` to move to the server they are on, or
 `/reregister <home>` to name another. The game shows the old and new home and asks them to confirm.
 The new home's ops then see the request and answer with `/dirtblock accept <player>` or
-`/dirtblock decline <player>`. The request lasts 30 minutes. The new home must be reachable; the old
-one can be off. Of two moves made during a split, the later one wins.
+`/dirtblock decline <player>`. The request lasts 30 minutes. The new home must be reachable, directly
+or through up to three linked homes (`.test/e2e/move.sh`); the old one can be off. Of two moves made during a split, the later one wins.
 
 **Claiming an area.** An op runs `/dirtblock claim <radius>` to claim the square around where they
 stand. The radius is at most 128 blocks and the area covers the full height. From the console, use
@@ -376,43 +437,12 @@ no vote is needed. The owner's own server never seals it.
 | Time | What happens at the other homes |
 |---|---|
 | At once (link gone, or not yet caught up) | Sealed: players from other homes cannot build, break, open, hit or drop anything inside. Water, lava, fire, growth, pistons, hoppers, dispensers, redstone and explosions stop at the edge. Mobs inside stand still. |
-| After 30 s | Walled as well: red particles show the edge. Walking, flying, pearls, chorus fruit, portals and boarding vehicles into the area are stopped, and anyone inside is moved to the nearest safe spot outside. |
+| After 30 s | Walled as well: red particles show the edge. Walking, flying, pearls, chorus fruit, portals and boarding vehicles into the area are stopped (each move's whole path is checked, so a fast elytra or minecart cannot cut a corner, and a rider is put down at the edge), and anyone inside is moved to the nearest safe spot outside. |
 | Contact back | The homes swap missed changes. Once that home has caught this one up, the area opens. |
 
 Players registered to the area's home are let through as usual, even while their home is down.
 
 ## Not built yet
 
-- A host list, once applied at a home, is not reversed. If votes reach two homes in very different
-  orders, they could apply different lists before the late votes arrive (it needs two lists open
-  at once and a near tie).
-- Join codes hold IPv4 addresses only, taken from `announce`; set it on homes that invite.
-- A passed long-split vote is carried out by the home that proposed it; if that home never comes
-  back, the block stays as it is (any host can propose it again).
-- Clash numbers are per home, and a clash may be logged more than once at one home when the other
-  side changed the block several times.
-- The change log grows forever (no snapshots or trimming yet; options are in
-  [docs/compaction.md](docs/compaction.md)).
-- A rollback puts back blocks only (not chest contents, sign text or mobs), and skips chunks
-  saved in the rare over-size `.mcc` files.
-- Fluids still flow at every home (chunk checks compare water and lava
-  sources only, not flowing fluid), and
-  redstone wiring, repeaters, observers and doors compute at every home (pistons and dispensers
-  run only at the chunk's runner).
-- XP orbs exist only at the runner. Item frames, armor stands, boats and minecarts are not shared.
-- A copy mob's full data (name tag, saddle, villager trades) is refreshed now and then and on
-  handover, so it can lag behind; villager trades can differ between homes.
-- Every hopper move is a stored change, so busy item sorters grow the change log quickly.
-- Mobs stand still for about three seconds when control of their chunk moves.
-- Items inside entities (donkeys, minecart chests, item frames) are not shared.
-- A copy taken back from a player who went offline is logged as kept, not removed.
-- `dupes.log` over-reports: a take that found the items already gone is logged as kept even when
-  no copy was made.
-- The record of recent takes lives in memory, so a clash that settles after a crash is logged as
-  kept rather than taken back.
-- Shared items don't merge into stacks on the ground.
-- Remote players are not tab-list entries (they are named in its footer).
-- Remote players show only in loaded chunks (near someone at this home).
-- The wall is drawn for each player near it; a player riding a fast vehicle or elytra can clip a
-  corner before the next check moves them out (within a second).
-- A move request (`/reregister <home>`) reaches only a home directly linked to the player's server.
+- World snapshots for joiners (option B in [docs/compaction.md](docs/compaction.md)): a new
+  home still replays the whole (trimmed) log from the seed. Waiting on your decision.
