@@ -37,6 +37,20 @@ during a split), every home settles it the same way, so all of them end up with 
 - A change that took a week or more to arrive (a long split) is flagged for a host vote and ops
   are told. Host voting is not built yet (stage 3), so the later change stays meanwhile.
 
+**Chunk checks.** Homes also compare chunks now and then: the chunks around their players, in
+turn, and any chunk changed here about three seconds after the change. Each check carries a short
+hash of every 16-block section. Where the hashes differ, the two homes swap those sections and
+keep the later version of each block, by stamp. A block with no stamp counts as the earliest, and
+when both stamps are equal the home whose id sorts first wins. Both homes end the same after one
+exchange. Properties that every home changes by itself (crop age, redstone power, lit, leaf
+distance and others, set in `check-ignore-properties`) are left out. Every block mended is
+written to `plugins/Dirtblock/repairs.log`. Each line there is a change the server did not catch
+at the time, so the log shows which gaps to close. `/dirtblock check` checks the chunk you stand
+in and prints the counts.
+
+**Player counts.** The server list counts and names the players at every home. The tab list's
+footer shows who is playing at the other homes.
+
 ## Parts
 
 - `sync/`: the sync service (Rust, iroh). It connects to other homes by public key, with a relay
@@ -84,5 +98,5 @@ cd plugin && ./gradlew build              # plugin/build/libs/dirtblock-0.1.0.ja
 - Block contents (signs, chests), items in containers, mobs, redstone wiring and fluids that flow on their own.
 - Crops and grass grow separately at each home, so farms can drift apart.
 - Shared items don't merge into stacks on the ground.
-- Remote players are not in the tab list, and they can't be hit.
+- Remote players are not tab-list entries (they are named in its footer), and they can't be hit.
 - Remote players show only in loaded chunks (near someone at this home).

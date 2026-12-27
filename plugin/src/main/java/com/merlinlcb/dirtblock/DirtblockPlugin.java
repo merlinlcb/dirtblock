@@ -31,6 +31,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private Hlc hlc;
     private BlockStamps stamps;
     private Clashes clashes;
+    private ChunkChecker checker;
     private volatile boolean reconnected;
     private boolean wasConnected;
     boolean debug;
@@ -41,6 +42,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     BlockStamps stamps() { return stamps; }
     SharedItems items() { return items; }
     LocalWatcher watcher() { return watcher; }
+    ChunkChecker checker() { return checker; }
 
     @Override
     public void onEnable() {
@@ -60,6 +62,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         hlc = new Hlc(getDataFolder().toPath().resolve("stamps.properties"), getLogger());
         stamps = new BlockStamps(this, hlc);
         clashes = new Clashes(this, getDataFolder().toPath());
+        checker = new ChunkChecker(this, getDataFolder().toPath());
         watcher = new LocalWatcher(this);
         applied = new Applied(getDataFolder().toPath().resolve("applied.properties"), getLogger());
         link = new SyncLink(getConfig().getInt("sync-port", 25580), getLogger(),
@@ -69,6 +72,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         items = new SharedItems(this);
         items.loadGone(getDataFolder().toPath().resolve("items-gone.txt"));
         world = new SharedWorld(this, getDataFolder().toPath().resolve("clock.properties"));
+        getServer().getPluginManager().registerEvents(remote, this);
         getServer().getPluginManager().registerEvents(world, this);
         getServer().getPluginManager().registerEvents(stamps, this);
         getServer().getPluginManager().registerEvents(clashes, this);
@@ -129,6 +133,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         }
         watcher.tick(Bukkit.getCurrentTick());
         if (Bukkit.getCurrentTick() % 20 == 0) world.tick();
+        if (Bukkit.getCurrentTick() % 10 == 5) checker.tick();
     }
 
     private void receive(Envelope env) {
@@ -140,6 +145,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             case PRESENCE -> remote.presence(env.getPresence());
             case GOODBYE -> remote.homeGone(env.getGoodbye().getHomeId());
             case HELLO -> hlc.setHomeId(env.getHello().getHomeId());
+            case CHECK -> checker.receive(env.getCheck());
+            case SECTIONS -> checker.receive(env.getSections());
             default -> {}
         }
     }
@@ -181,6 +188,16 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 b.setBlockData(Bukkit.createBlockData(args[4]), true);
                 sender.sendMessage("Set " + b.getX() + " " + b.getY() + " " + b.getZ() + " to " + args[4]);
             }
+            // Test helper: change a block here without telling anyone, as a missed change would.
+            // "stamped" also gives it a fresh stamp, as if the change had been made and then lost.
+            case "setquiet" -> {
+                if (args.length < 5) return false;
+                World w = sender instanceof Player p ? p.getWorld() : Bukkit.getWorlds().getFirst();
+                Block b = w.getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
+                b.setBlockData(Bukkit.createBlockData(args[4]), false);
+                if (args.length > 5 && args[5].equals("stamped")) stamps.put(b, new BlockStamps.Rec(hlc.now(), null, List.of()));
+                sender.sendMessage("Quietly set " + b.getX() + " " + b.getY() + " " + b.getZ() + " to " + args[4]);
+            }
             case "drop" -> {
                 if (args.length < 5) return false;
                 World w = sender instanceof Player p ? p.getWorld() : Bukkit.getWorlds().getFirst();
@@ -208,6 +225,18 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                     return true;
                 }
                 sender.sendMessage(clashes.restore(Integer.parseInt(args[1]), args[2].equals("lost")));
+            }
+            case "check" -> {
+                if (sender instanceof Player p) {
+                    checker.sendCheck(new ChunkChecker.ChunkKey(p.getWorld(), p.getLocation().getBlockX() >> 4,
+                            p.getLocation().getBlockZ() >> 4), true);
+                    sender.sendMessage("Checking this chunk with the other homes.");
+                } else if (args.length >= 3) {
+                    checker.sendCheck(new ChunkChecker.ChunkKey(Bukkit.getWorlds().getFirst(),
+                            Integer.parseInt(args[1]), Integer.parseInt(args[2])), true);
+                    sender.sendMessage("Checking chunk " + args[1] + "," + args[2] + " with the other homes.");
+                }
+                checker.status().forEach(sender::sendMessage);
             }
             case "say" -> {
                 String text = String.join(" ", java.util.Arrays.copyOfRange(args, 1, args.length));

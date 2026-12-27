@@ -48,6 +48,10 @@ final class SharedWorld implements Listener {
     private boolean applying;
     private boolean clockPending;
     private boolean weatherPending;
+    /** The weather all homes last agreed on (rain, thunder while raining); null until known. */
+    private Boolean sharedStorm, sharedThunder;
+    /** Shortest duration applied from another home: anything shorter flips the weather straight back. */
+    private static final int MIN_WEATHER_TICKS = 600;
 
     SharedWorld(DirtblockPlugin plugin, Path file) {
         this.plugin = plugin;
@@ -143,9 +147,15 @@ final class SharedWorld implements Listener {
         Bukkit.getScheduler().runTask(plugin, () -> {
             weatherPending = false;
             World w = main();
+            boolean storm = w.hasStorm(), thunder = storm && w.isThundering();
+            // Only a change players can see is shared. The thunder flag flips by itself in clear
+            // weather, and an applied change can fire events of its own; neither goes back out.
+            if (Boolean.valueOf(storm).equals(sharedStorm) && Boolean.valueOf(thunder).equals(sharedThunder)) return;
+            sharedStorm = storm;
+            sharedThunder = thunder;
             weatherAt = now();
             Weather m = Weather.newBuilder().setDimension(Ids.dimension(w))
-                    .setStorm(w.hasStorm()).setThunder(w.isThundering())
+                    .setStorm(storm).setThunder(thunder)
                     .setWeatherTicks(w.getWeatherDuration()).setThunderTicks(w.getThunderDuration())
                     .setClearTicks(w.getClearWeatherDuration()).setSetAtMs(weatherAt).build();
             plugin.link().send(Envelope.newBuilder().setChange(Change.newBuilder().setWeather(m)).build(), false);
@@ -157,14 +167,16 @@ final class SharedWorld implements Listener {
         World w = main();
         if (!m.getDimension().equals(Ids.dimension(w)) || m.getSetAtMs() <= weatherAt) return;
         weatherAt = m.getSetAtMs();
+        boolean storm = m.getStorm(), thunder = storm && m.getThunder();
+        sharedStorm = storm;
+        sharedThunder = thunder;
         applying = true;
         try {
-            w.setStorm(m.getStorm());
-            if (m.getStorm()) w.setWeatherDuration(Math.max(1, m.getWeatherTicks()));
-            else if (m.getClearTicks() > 0) w.setClearWeatherDuration(m.getClearTicks());
-            else w.setWeatherDuration(Math.max(1, m.getWeatherTicks()));
-            w.setThundering(m.getThunder());
-            w.setThunderDuration(Math.max(1, m.getThunderTicks()));
+            w.setStorm(storm);
+            if (storm) w.setWeatherDuration(Math.max(MIN_WEATHER_TICKS, m.getWeatherTicks()));
+            else w.setClearWeatherDuration(Math.max(MIN_WEATHER_TICKS, m.getClearTicks() > 0 ? m.getClearTicks() : m.getWeatherTicks()));
+            w.setThundering(thunder);
+            if (storm) w.setThunderDuration(Math.max(MIN_WEATHER_TICKS, m.getThunderTicks()));
         } finally {
             applying = false;
         }

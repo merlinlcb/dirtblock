@@ -63,6 +63,13 @@ final class BlockStamps implements Listener {
         return new Rec(s, r.player(), r.drops());
     }
 
+    /** A copy of every stamp in a chunk, by index; safe to read off the main thread. */
+    Map<Integer, Rec> all(Chunk c) {
+        Cached cached = cache.computeIfAbsent(c.getWorld(), w -> new HashMap<>())
+                .computeIfAbsent(c.getChunkKey(), k -> new Cached(read(c)));
+        return new HashMap<>(cached.blocks);
+    }
+
     void put(Block b, Rec r) {
         Cached c = chunk(b);
         c.blocks.put(index(b), r);

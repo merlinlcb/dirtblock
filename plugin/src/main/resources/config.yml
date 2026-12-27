@@ -6,3 +6,11 @@ debug: false
 
 # TEST ONLY: let this home run with online-mode=false (one account testing). Never for real play.
 allow-offline-mode-for-testing: false
+
+# Chunk checks: homes compare the chunks around their players (this many chunks out) and the
+# chunks just changed (this long after the change), and mend whatever differs. See repairs.log.
+check-radius: 3
+check-after-change-ms: 3000
+# Block properties left out of the comparison, because every home changes them by itself.
+check-ignore-properties: [age, power, powered, lit, distance, moisture, stage, triggered, honey_level,
+  hatch, bloom, sculk_sensor_phase, shrieking, can_summon, cracked, tip, thickness, berries, signal_fire]

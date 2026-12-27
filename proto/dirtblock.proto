@@ -125,7 +125,35 @@ message Envelope {
     Goodbye goodbye = 5;
     Have have = 6;
     Hello hello = 7;
+    ChunkCheck check = 8;
+    ChunkSections sections = 9;
   }
+}
+
+// Homes compare loaded chunks now and then, so a change one of them missed is found and mended.
+// A check carries a short hash of each 16-block-high section; a home whose own hashes differ answers
+// with its blocks in those sections, and the asker answers back with its own. For each block that
+// differs, both homes keep the version with the later stamp (no stamp counts as earliest; equal
+// stamps go to the home whose id sorts first), so they end the same without another round.
+message ChunkCheck {
+  string home_id = 1;
+  string dimension = 2; int32 x = 3; int32 z = 4;
+  int32 min_section = 5;              // Section number of the first hash (world bottom / 16)
+  repeated fixed64 hashes = 6;        // One per section, bottom up; 0 = all air
+}
+message ChunkSections {
+  string home_id = 1;                 // Sender
+  string to_home = 2;                 // The home it answers
+  string dimension = 3; int32 x = 4; int32 z = 5;
+  bool reply = 6;                     // An answer to an answer: apply, don't answer again
+  repeated Section sections = 7;
+  repeated string homes = 8;          // Home ids for the stamps below
+}
+message Section {
+  int32 y = 1;                        // Section number
+  repeated string palette = 2;        // Block states, first seen first
+  bytes blocks = 3;                   // 4096 big-endian uint16 palette indexes, in y, z, x order
+  repeated BlockStamp stamps = 4;     // Stamps of blocks in this section (player and drops left out)
 }
 
 // First frame each way on a connection

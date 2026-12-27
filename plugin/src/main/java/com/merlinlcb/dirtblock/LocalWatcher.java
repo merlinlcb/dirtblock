@@ -256,6 +256,47 @@ final class LocalWatcher implements Listener {
         touch(e.getBlock(), null);
     }
 
+    /** Blocks physics breaks in a chain: the sugar cane above a broken one, a torch on a broken wall. */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onDestroy(com.destroystokyo.paper.event.block.BlockDestroyEvent e) { touch(e.getBlock(), null); }
+
+    /** Opening doors and gates, flipping levers, pressing buttons, eating cake, tuning note blocks... */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onInteract(org.bukkit.event.player.PlayerInteractEvent e) {
+        Block b = e.getClickedBlock();
+        if (b == null || e.useInteractedBlock() == org.bukkit.event.Event.Result.DENY) return;
+        if (e.getAction() != org.bukkit.event.block.Action.RIGHT_CLICK_BLOCK
+                && e.getAction() != org.bukkit.event.block.Action.PHYSICAL) return;
+        touch(b, null);
+        actor.putIfAbsent(b, e.getPlayer().getUniqueId());
+    }
+
+    /** Bonemeal a player used: what grew is shared (growing by itself is not). */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onFertilize(org.bukkit.event.block.BlockFertilizeEvent e) {
+        touch(e.getBlock(), null);
+        for (BlockState s : e.getBlocks()) touch(s.getBlock(), null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onTreeGrow(org.bukkit.event.world.StructureGrowEvent e) {
+        if (!e.isFromBonemeal()) return;
+        touch(e.getLocation().getBlock(), null);
+        for (BlockState s : e.getBlocks()) touch(s.getBlock(), null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onSponge(org.bukkit.event.block.SpongeAbsorbEvent e) {
+        touch(e.getBlock(), null);
+        for (BlockState s : e.getBlocks()) touch(s.getBlock(), null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onCauldron(org.bukkit.event.block.CauldronLevelChangeEvent e) { touch(e.getBlock(), null); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPrime(org.bukkit.event.block.TNTPrimeEvent e) { touch(e.getBlock(), null); }
+
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPistonExtend(BlockPistonExtendEvent e) {
         touchPiston(e.getBlock(), e.getBlocks(), e.getDirection());
@@ -327,6 +368,7 @@ final class LocalWatcher implements Listener {
             if (who != null) c.setPlayerId(Ids.bytes(who));
             if (plugin.debug) plugin.getLogger().info("sending " + b.getX() + " " + b.getY() + " " + b.getZ() + " " + now);
             plugin.link().send(Envelope.newBuilder().setChange(c).build(), false);
+            plugin.checker().changed(b);
         }
         if (moving && !checkScheduled) {
             checkScheduled = true;

@@ -1,5 +1,6 @@
 package com.merlinlcb.dirtblock;
 
+import com.destroystokyo.paper.event.server.PaperServerListPingEvent;
 import com.destroystokyo.paper.profile.ProfileProperty;
 import com.merlinlcb.dirtblock.proto.PlayerAction;
 import com.merlinlcb.dirtblock.proto.PlayerPose;
@@ -12,11 +13,16 @@ import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Mannequin;
+import org.bukkit.entity.Player;
 import org.bukkit.entity.Pose;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.ItemStack;
 
 import java.util.HashMap;
+import java.util.TreeMap;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.UUID;
@@ -25,7 +31,7 @@ import java.util.UUID;
  * Players at other homes, shown here as Mannequins. They are never saved to the world
  * (setPersistent(false)) and carry a scoreboard tag so a crash can't leave one behind.
  */
-final class RemotePlayers {
+final class RemotePlayers implements Listener {
     static final String TAG = "dirtblock-remote";
 
     private record Info(String name, String home, String skinValue, String skinSignature) {}
@@ -43,6 +49,49 @@ final class RemotePlayers {
         return out;
     }
 
+    /** The server list counts and names players at every home, not just this one. */
+    @EventHandler
+    public void onPing(PaperServerListPingEvent e) {
+        if (info.isEmpty()) return;
+        e.setNumPlayers(e.getNumPlayers() + info.size());
+        if (e.shouldHidePlayers()) return;
+        info.forEach((id, i) -> {
+            if (e.getListedPlayers().size() < 12) {
+                e.getListedPlayers().add(new PaperServerListPingEvent.ListedPlayerInfo(i.name + " (" + i.home + ")", id));
+            }
+        });
+    }
+
+    @EventHandler
+    public void onJoin(PlayerJoinEvent e) {
+        showFooter(e.getPlayer());
+    }
+
+    /** The tab list's footer names who is playing at the other homes. */
+    private void refreshFooters() {
+        for (Player p : Bukkit.getOnlinePlayers()) showFooter(p);
+    }
+
+    private void showFooter(Player p) {
+        if (info.isEmpty()) {
+            p.sendPlayerListFooter(Component.empty());
+            return;
+        }
+        Map<String, StringBuilder> byHome = new TreeMap<>();
+        info.values().forEach(i -> {
+            StringBuilder b = byHome.computeIfAbsent(i.home, h -> new StringBuilder());
+            if (!b.isEmpty()) b.append(", ");
+            b.append(i.name);
+        });
+        Component footer = Component.text(info.size() + " playing at other homes", NamedTextColor.GRAY);
+        for (Map.Entry<String, StringBuilder> e : byHome.entrySet()) {
+            footer = footer.append(Component.newline())
+                    .append(Component.text(e.getKey() + ": ", NamedTextColor.DARK_GREEN))
+                    .append(Component.text(e.getValue().toString(), NamedTextColor.WHITE));
+        }
+        p.sendPlayerListFooter(footer);
+    }
+
     /** Remove mannequins left over from an earlier run. */
     void sweep() {
         for (World w : Bukkit.getWorlds()) {
@@ -56,13 +105,14 @@ final class RemotePlayers {
         UUID id = Ids.uuid(p.getPlayerId());
         if (id == null) return;
         if (!p.getOnline()) {
-            info.remove(id);
+            if (info.remove(id) != null) refreshFooters();
             despawn(id);
             return;
         }
         if (Bukkit.getPlayer(id) != null) return; // The same account is playing here.
         Info next = new Info(p.getName(), p.getHomeId(), p.getSkinValue(), p.getSkinSignature());
         Info prev = info.put(id, next);
+        if (!next.equals(prev)) refreshFooters();
         Mannequin m = shown.get(id);
         if (m != null && !next.equals(prev)) dress(m, id, next);
     }
@@ -137,17 +187,20 @@ final class RemotePlayers {
                 it.remove();
             }
         }
+        refreshFooters();
     }
 
     /** The sync link dropped: we no longer know who is where. */
     void clear() {
         for (UUID id : shown.keySet().toArray(UUID[]::new)) despawn(id);
+        boolean had = !info.isEmpty();
         info.clear();
+        if (had) refreshFooters();
     }
 
     /** A local player joined with the same account as a remote one. */
     void localJoined(UUID id) {
-        info.remove(id);
+        if (info.remove(id) != null) refreshFooters();
         despawn(id);
     }
 
