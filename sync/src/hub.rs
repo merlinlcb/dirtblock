@@ -67,12 +67,21 @@ struct State {
     areas_sent: Vec<pb::Area>,
     /// Players who asked to move their home here, by uuid: (name, old home, when asked).
     moves: HashMap<Vec<u8>, (String, String, std::time::Instant)>,
+    /// What each linked home last said it holds, and when (wall ms): what the log may trim.
+    peer_have: HashMap<String, (HashMap<String, u64>, i64)>,
+    /// Linked homes' names by key, for hosts listed without a name.
+    peer_names: HashMap<Vec<u8>, String>,
 }
+
+/// A home not heard from for this long no longer holds back trimming (the long-split limit:
+/// it goes through the long-split vote when it is back anyway).
+const TRIM_GONE_MS: i64 = 7 * 24 * 3600 * 1000;
 
 /// How long after losing a home its area gets a wall (spec: 30 seconds).
 const WALL_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long a move request waits for this home's host.
 const MOVE_ASK_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const MOVE_HOPS: u32 = 3;
 /// The widest area a home may claim, in blocks per side.
 const MAX_AREA: i32 = 512;
 
@@ -96,6 +105,8 @@ pub struct Hub {
     last_heard: Arc<std::sync::atomic::AtomicI64>,
     /// Test only: links to other homes are cut (see `netcut`).
     cut: Arc<std::sync::atomic::AtomicBool>,
+    /// Test only: links to these homes alone are cut (`netcut on <home>`).
+    cut_keys: Arc<Mutex<std::collections::HashSet<EndpointId>>>,
     test_hooks: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -196,6 +207,8 @@ impl Hub {
                 land,
                 areas_sent: Vec::new(),
                 moves: HashMap::new(),
+                peer_have: HashMap::new(),
+                peer_names: HashMap::new(),
             })),
             home_id,
             key,
@@ -208,6 +221,7 @@ impl Hub {
             join_tx: Arc::new(join_tx),
             last_heard: Arc::new(std::sync::atomic::AtomicI64::new(hlc::mono_ms())),
             cut: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cut_keys: Arc::default(),
             test_hooks: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -332,6 +346,10 @@ impl Hub {
             p.online = false;
             self.send_peers(None, Lane::Live, &Envelope { body: Some(Body::Presence(p)) });
         }
+        // After every list the game sent (same lane, in order): the other homes can carry on with
+        // its mobs at once, without waiting in case more is on the way.
+        let stopped = pb::Mobs { run_by: self.home_id.clone(), stopped: true, ..Default::default() };
+        self.send_peers(None, Lane::Reliable, &Envelope { body: Some(Body::Mobs(stopped)) });
     }
 
     /// A frame from this home's game server.
@@ -411,7 +429,7 @@ impl Hub {
 
     /// A frame from a peer.
     pub fn from_peer(&self, peer: EndpointId, peer_home: &str, env: Envelope) {
-        if self.cut.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.is_cut_peer(&peer) {
             return; // test: as if the frame never arrived
         }
         self.last_heard.store(hlc::mono_ms(), std::sync::atomic::Ordering::Relaxed);
@@ -502,8 +520,20 @@ impl Hub {
                 if h.wall_ms != 0 {
                     self.links.lock().unwrap().clocks.insert(peer_home.to_string(), h.wall_ms - hlc::wall_ms());
                 }
-                let (n, mut bytes) = Self::catch_up(&mut st, &h.seen, None, None);
+                st.peer_have.insert(peer_home.to_string(), (h.seen.clone(), hlc::wall_ms()));
+                st.peer_names.insert(peer.as_bytes().to_vec(), peer_home.to_string());
+                if h.report {
+                    return; // only what it holds, for trimming
+                }
+                let (n, changes) = Self::catch_up(&mut st, &h.seen, None, None);
                 tracing::info!(home = %peer_home, changes = n, "catching up a home");
+                // Who plays here goes first, on the same lane: changes made during a split are
+                // settled there knowing which of their takers are playing here.
+                let mut bytes = Vec::new();
+                for (p, _) in st.presence.values().filter(|(_, local)| *local) {
+                    bytes.extend(frame::encode(&Envelope { body: Some(Body::Presence(p.clone())) }));
+                }
+                bytes.extend(changes);
                 bytes.extend(frame::encode(&Envelope { body: Some(Body::CaughtUp(pb::CaughtUp {})) }));
                 // Sent even when empty: it tells the link the peer is caught up.
                 let _ = self.to_peers.send(Outbound { from: None, to: Some(peer), lane: Lane::Reliable, bytes: Arc::new(bytes), origin: None });
@@ -536,6 +566,12 @@ impl Hub {
                 if m.to_home == self.home_id {
                     let lines = self.move_asked(&mut st, m.clone());
                     Self::notify(&mut st, 0, lines);
+                } else if m.hops < MOVE_HOPS {
+                    // Not for us: pass it on, so a home not linked to the player's server still hears.
+                    drop(st);
+                    let mut m = m.clone();
+                    m.hops += 1;
+                    self.send_peers(Some(peer), Lane::Reliable, &Envelope { body: Some(Body::MoveAsk(m)) });
                 }
             }
             Some(Body::Links(l)) => {
@@ -548,7 +584,7 @@ impl Hub {
 
     /// What this home holds, to send a peer right after Hello.
     pub fn have(&self) -> pb::Have {
-        pb::Have { seen: self.state.lock().unwrap().store.have(), own_after: None, wall_ms: hlc::wall_ms() }
+        pb::Have { seen: self.state.lock().unwrap().store.have(), own_after: None, wall_ms: hlc::wall_ms(), report: false }
     }
 
     /// Frames to send a peer right after it connects: who is playing here now.
@@ -592,6 +628,61 @@ impl Hub {
     }
 
     /// A peer left or dropped: its players disappear here.
+    /// Tell the linked homes what this one holds, so each knows what it may trim.
+    pub fn report_have(&self) {
+        let mut have = self.have();
+        have.report = true;
+        self.send_peers(None, Lane::Reliable, &Envelope { body: Some(Body::Have(have)) });
+    }
+
+    /// Trim the change log of changes later ones replaced, where every home holds both
+    /// (crate::compact). Returns what happened, for the log or the op who asked.
+    pub fn compact(&self) -> Vec<String> {
+        let mut st = self.state.lock().unwrap();
+        self.compact_locked(&mut st)
+    }
+
+    fn compact_locked(&self, st: &mut State) -> Vec<String> {
+        let now = hlc::wall_ms();
+        let me = self.key.public();
+        let others: Vec<String> = st.registry.book.current().hosts.iter()
+            .filter(|h| h.public_key != me.as_bytes())
+            .map(|h| if h.home_id.is_empty() { st.peer_names.get(&h.public_key).cloned().unwrap_or_default() } else { h.home_id.clone() })
+            .collect();
+        let mut haves = Vec::new();
+        let mut waiting = Vec::new();
+        for home in &others {
+            let heard = st.peer_have.get(home).map(|(_, t)| *t).unwrap_or(0).max(st.store.newest_from(home));
+            match st.peer_have.get(home) {
+                _ if !home.is_empty() && now - heard > TRIM_GONE_MS => {} // gone over a week
+                Some((seen, _)) => haves.push(seen.clone()),
+                None => waiting.push(if home.is_empty() { "a host not linked yet".into() } else { home.clone() }),
+            }
+        }
+        if !waiting.is_empty() {
+            return vec![format!("Change log not trimmed: no word yet from {} about what it holds.", waiting.join(", "))];
+        }
+        let all = match st.store.missing(&HashMap::new(), None, None) {
+            Ok(a) => a,
+            Err(e) => return vec![format!("Change log not trimmed: reading it failed: {e:#}")],
+        };
+        let held = |home: &str, seq: u64| haves.iter().all(|h| h.get(home).is_some_and(|&n| n >= seq));
+        let trim = crate::compact::plan(&all, held);
+        let before = st.store.size();
+        if trim.is_empty() {
+            return vec![format!("Change log: nothing to trim ({} changes, {} KB).", all.len(), before / 1024)];
+        }
+        let started = std::time::Instant::now();
+        if let Err(e) = st.store.compact(&trim) {
+            tracing::error!("trimming the change log failed: {e:#}");
+            return vec![format!("Change log not trimmed: {e:#}")];
+        }
+        let after = st.store.size();
+        tracing::info!(trimmed = trim.len(), changes = all.len(), before, after, ms = started.elapsed().as_millis() as u64, "change log trimmed");
+        vec![format!("Change log trimmed: {} of {} changes replaced by later ones, {} KB -> {} KB.",
+            trim.len(), all.len(), before / 1024, after / 1024)]
+    }
+
     pub fn peer_gone(&self, peer_home: &str) {
         let changed = {
             let mut l = self.links.lock().unwrap();
@@ -668,6 +759,11 @@ impl Hub {
     /// Test only: links to other homes are cut.
     pub fn is_cut(&self) -> bool {
         self.cut.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test only: the link to this peer is cut, by `netcut on` or `netcut on <its home>`.
+    pub fn is_cut_peer(&self, peer: &EndpointId) -> bool {
+        self.is_cut() || self.cut_keys.lock().unwrap().contains(peer)
     }
 
     // ---- Plugins ----
@@ -950,6 +1046,20 @@ impl Hub {
             "join" => self.join(st, &r),
             "unhost" => self.unhost(st, &r),
             "hosts" => self.hosts_list(st),
+            "netcut" if self.test_hooks.load(std::sync::atomic::Ordering::Relaxed) && !r.arg.is_empty() => {
+                let key = st.registry.book.current().hosts.iter().find(|h| h.home_id == r.arg)
+                    .and_then(|h| <[u8; 32]>::try_from(h.public_key.as_slice()).ok())
+                    .and_then(|b| EndpointId::from_bytes(&b).ok());
+                match key {
+                    None => vec![format!("No home is called {}.", r.arg)],
+                    Some(key) => {
+                        let mut k = self.cut_keys.lock().unwrap();
+                        if r.flag { k.insert(key); } else { k.remove(&key); }
+                        tracing::warn!(cut = r.flag, home = %r.arg, "test: link to one home {}", if r.flag { "cut" } else { "restored" });
+                        vec![format!("Test: link to {} {}.", r.arg, if r.flag { "cut" } else { "restored" })]
+                    }
+                }
+            }
             "netcut" if self.test_hooks.load(std::sync::atomic::Ordering::Relaxed) => {
                 self.cut.store(r.flag, std::sync::atomic::Ordering::Relaxed);
                 tracing::warn!(cut = r.flag, "test: links to other homes {}", if r.flag { "cut" } else { "restored" });
@@ -975,6 +1085,7 @@ impl Hub {
                     None => vec!["Test: give a uuid as 32 hex digits.".into()],
                 }
             }
+            "compact" => self.compact_locked(st),
             "maintenance" => vec![if st.paused { "Maintenance mode: on (frozen until contact is back).".into() } else { "Maintenance mode: off.".into() }],
             "list" => self.list(st),
             "retry" => match st.registry.find(&r.arg) {
@@ -1676,7 +1787,7 @@ impl Hub {
         if from == to {
             return vec![format!("Your home is {to} already.")];
         }
-        let m = pb::MoveAsk { player_uuid: r.player_uuid.clone(), player_name: r.player_name.clone(), to_home: to.clone(), from_home: from };
+        let m = pb::MoveAsk { player_uuid: r.player_uuid.clone(), player_name: r.player_name.clone(), to_home: to.clone(), from_home: from, hops: 0 };
         if to == self.home_id {
             let lines = self.move_asked(st, m);
             Self::notify(st, 0, lines);
@@ -1684,7 +1795,11 @@ impl Hub {
             if !st.registry.book.current().hosts.iter().any(|h| h.home_id == to) {
                 return vec![format!("No home is called {to}.")];
             }
-            if !self.links.lock().unwrap().mine.contains(&to) {
+            let reach = {
+                let l = self.links.lock().unwrap();
+                l.mine.contains(&to) || l.mine.iter().any(|h| l.theirs.get(h).is_some_and(|t| t.contains(&to)))
+            };
+            if !reach {
                 return vec![format!("{to} cannot be reached right now; the new home must be online to accept.")];
             }
             self.send_peers(None, Lane::Reliable, &Envelope { body: Some(Body::MoveAsk(m)) });
@@ -1697,7 +1812,12 @@ impl Hub {
         st.moves.retain(|_, (_, _, t)| now.duration_since(*t) < MOVE_ASK_FOR);
         let name = if m.player_name.is_empty() { plugins::hex(&m.player_uuid)[..8].to_string() } else { m.player_name.clone() };
         let from = if m.from_home.is_empty() { "no home".to_string() } else { m.from_home.clone() };
+        // The same ask can arrive by more than one path: say it once.
+        let again = st.moves.get(&m.player_uuid).is_some_and(|(_, _, t)| now.duration_since(*t) < std::time::Duration::from_secs(10));
         st.moves.insert(m.player_uuid, (name.clone(), from.clone(), now));
+        if again {
+            return vec![];
+        }
         tracing::info!(player = %name, from = %from, "a player asks to move home here");
         vec![format!("{name} asks to move their home here from {from}. A host accepts with /dirtblock accept {name} (or decline); the ask lasts 30 minutes.")]
     }

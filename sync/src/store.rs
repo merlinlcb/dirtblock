@@ -12,7 +12,7 @@ use prost::Message;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_CHANGE: u32 = 4 * 1024 * 1024;
 
@@ -25,6 +25,7 @@ struct At {
 }
 
 pub struct Store {
+    dir: PathBuf,
     file: File,
     end: u64,
     /// home -> seq -> where the encoded change is, and its stamp
@@ -50,7 +51,7 @@ impl Store {
         file.try_lock().map_err(|_| {
             anyhow::anyhow!("{} is in use by another dirtblock-sync; stop it first", path.display())
         })?;
-        let mut store = Store { file, end: 0, index: HashMap::new(), stamps: HashSet::new(), contiguous: HashMap::new(), latest: None };
+        let mut store = Store { dir: dir.to_path_buf(), file, end: 0, index: HashMap::new(), stamps: HashSet::new(), contiguous: HashMap::new(), latest: None };
 
         let mut rd = BufReader::new(store.file.try_clone()?);
         rd.seek(SeekFrom::Start(0))?;
@@ -128,6 +129,54 @@ impl Store {
         let offset = self.end + 4;
         self.end += frame.len() as u64;
         self.note(c, offset, len);
+        Ok(())
+    }
+
+    /// The log's size in bytes.
+    pub fn size(&self) -> u64 {
+        self.end
+    }
+
+    /// Newest stamp time from a home (0 if none), to tell a home long gone.
+    pub fn newest_from(&self, home: &str) -> i64 {
+        self.index.get(home).map(|m| m.values().map(|a| a.time_ms).max().unwrap_or(0)).unwrap_or(0)
+    }
+
+    /// Rewrite the log with the changes in `trim` turned into stubs (crate::compact), and reopen it.
+    /// Written beside it and renamed over it, so a crash leaves the old log or the new one whole.
+    pub fn compact(&mut self, trim: &HashSet<(String, u64)>) -> Result<()> {
+        let path = self.dir.join("changes.log");
+        let tmp = self.dir.join("changes.log.new");
+        {
+            let mut out = std::io::BufWriter::new(File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?);
+            let mut rd = BufReader::new(self.file.try_clone()?);
+            rd.seek(SeekFrom::Start(0))?;
+            let mut pos = 0u64;
+            while pos < self.end {
+                let mut len = [0u8; 4];
+                rd.read_exact(&mut len)?;
+                let n = u32::from_be_bytes(len);
+                let mut buf = vec![0u8; n as usize];
+                rd.read_exact(&mut buf)?;
+                pos += 4 + n as u64;
+                let c = Change::decode(buf.as_slice())?;
+                let id = c.stamp.as_ref().map(|s| (s.home_id.clone(), c.home_seq));
+                if id.is_some_and(|id| trim.contains(&id)) {
+                    let body = crate::compact::stub(&c).encode_to_vec();
+                    out.write_all(&(body.len() as u32).to_be_bytes())?;
+                    out.write_all(&body)?;
+                } else {
+                    out.write_all(&len)?;
+                    out.write_all(&buf)?;
+                }
+            }
+            out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        if let Ok(d) = File::open(&self.dir) {
+            let _ = d.sync_all();
+        }
+        *self = Store::open(&self.dir.clone())?;
         Ok(())
     }
 
@@ -214,6 +263,27 @@ mod tests {
         // b1 (t5), a2 (t20), a4 (t40): sorted by time
         assert_eq!(got, vec![105, 220, 440]);
         assert_eq!(s.missing(&have, Some("a"), None).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_keeps_numbers_and_stamps() {
+        let dir = tmp("compact");
+        let mut s = Store::open(&dir).unwrap();
+        for i in 1..=4 {
+            s.append(&change("a", i, i as i64 * 10)).unwrap();
+        }
+        let before = s.size();
+        s.compact(&HashSet::from([("a".to_string(), 2), ("a".to_string(), 3)])).unwrap();
+        assert!(s.size() < before);
+        assert_eq!(s.have().get("a"), Some(&4)); // still contiguous
+        let all = s.missing(&HashMap::new(), None, None).unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(all[1].body.is_none() && all[2].body.is_none() && all[0].body.is_some() && all[3].body.is_some());
+        s.append(&change("a", 5, 50)).unwrap(); // and it still appends after reopening
+        drop(s);
+        let s = Store::open(&dir).unwrap();
+        assert_eq!(s.have().get("a"), Some(&5));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

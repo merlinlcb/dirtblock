@@ -6,6 +6,7 @@
 //! - A home or game server that was away is sent what it missed from the log (`Have`).
 //! - Live frames (poses, actions, presence) go to direct peers only and are never saved.
 
+mod compact;
 mod config;
 mod files;
 mod frame;
@@ -152,6 +153,28 @@ async fn run(cfg: config::Config) -> Result<()> {
         hub.enable_test_hooks();
     }
     tokio::spawn(maint::run(hub.clone(), std::time::Duration::from_secs(cfg.pause_after_secs), cfg.internet_check.clone()));
+    {
+        // Tell the other homes what this one holds now and then, and trim the log once a day.
+        let hub = hub.clone();
+        let (report, every) = (cfg.have_report_secs.max(1), cfg.compact_every_hours * 3600);
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let mut last = 0u64;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(report)).await;
+                hub.report_have();
+                let up = started.elapsed().as_secs();
+                if every > 0 && up - last >= every {
+                    last = up;
+                    let hub = hub.clone();
+                    let lines = tokio::task::spawn_blocking(move || hub.compact()).await.unwrap_or_default();
+                    for l in lines {
+                        tracing::info!("{l}");
+                    }
+                }
+            }
+        });
+    }
     let local = tokio::spawn(local::serve(cfg.local_port, hub.clone()));
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let net = tokio::spawn(peers::run(endpoint.clone(), cfg.clone(), hub.clone()));

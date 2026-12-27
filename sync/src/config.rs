@@ -46,12 +46,26 @@ pub struct Config {
     /// Well-known addresses ("ip:port", TCP) for the internet check. Any one answering = working.
     #[serde(default = "default_internet_check")]
     pub internet_check: Vec<String>,
+    /// How often to tell the other homes what this one holds, so each knows what it may trim.
+    #[serde(default = "default_have_report")]
+    pub have_report_secs: u64,
+    /// How often to trim the change log of changes later ones replaced (0: only on request).
+    #[serde(default = "default_compact_every")]
+    pub compact_every_hours: u64,
     /// Test only: accept `netcut` requests, which drop and refuse every link to other homes.
     #[serde(default)]
     pub test_hooks: bool,
     /// Test only (needs test_hooks): run as if this home's clock were off by this many ms.
     #[serde(default)]
     pub clock_offset_ms: i64,
+}
+
+fn default_have_report() -> u64 {
+    300
+}
+
+fn default_compact_every() -> u64 {
+    24
 }
 
 fn default_pause_after() -> u64 {

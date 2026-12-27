@@ -33,7 +33,16 @@ pub async fn bind(key: SecretKey, cfg: &Config) -> Result<Endpoint> {
     } else {
         Endpoint::builder(presets::Minimal)
     };
+    // A home that vanishes (power, network) is noticed in about 4 s instead of iroh's 30: its
+    // chunks and mobs pass to the next home that soon.
+    let transport = iroh::endpoint::QuicTransportConfig::builder()
+        .keep_alive_interval(Duration::from_secs(1))
+        .max_idle_timeout(Some(Duration::from_secs(4).try_into().context("idle timeout")?))
+        .default_path_keep_alive_interval(Duration::from_secs(1))
+        .default_path_max_idle_timeout(Duration::from_secs(4))
+        .build();
     let builder = builder
+        .transport_config(transport)
         .secret_key(key)
         .alpns(vec![ALPN.to_vec()])
         .bind_addr(SocketAddr::from(([0, 0, 0, 0], cfg.iroh_port)))
@@ -89,7 +98,7 @@ pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
                 Err(e) => return tracing::debug!("incoming failed: {e:#}"),
             };
             let peer = conn.remote_id();
-            if net.hub.is_cut() {
+            if net.hub.is_cut_peer(&peer) {
                 conn.close(5u32.into(), b"cut (test)");
                 return;
             }
@@ -111,8 +120,8 @@ pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
 async fn cut_watch(net: Net) {
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        if net.hub.is_cut() {
-            let conns: Vec<Connection> = net.links.lock().unwrap().values().map(|(_, c)| c.clone()).collect();
+        {
+            let conns: Vec<Connection> = net.links.lock().unwrap().iter().filter(|(k, _)| net.hub.is_cut_peer(k)).map(|(_, (_, c))| c.clone()).collect();
             for c in conns {
                 c.close(5u32.into(), b"cut (test)");
             }
@@ -311,7 +320,7 @@ async fn dial_loop(net: Net, peer: EndpointId, addrs: Vec<SocketAddr>, first: bo
         if linked {
             unlinked_since = tokio::time::Instant::now();
         }
-        if !linked && !net.hub.is_cut() && (first || unlinked_since.elapsed() >= SECOND_DIALER_WAIT) {
+        if !linked && !net.hub.is_cut_peer(&peer) && (first || unlinked_since.elapsed() >= SECOND_DIALER_WAIT) {
             let addr = EndpointAddr::from_parts(peer, addrs.iter().copied().map(TransportAddr::Ip));
             match net.endpoint.connect(addr, ALPN).await {
                 Ok(conn) => {

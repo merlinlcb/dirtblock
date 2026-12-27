@@ -111,7 +111,11 @@ message Goodbye { string home_id = 1; }
 // Catching up: the highest home_seq held from each home
 // Game server to its sync service: changes it holds from each home, by seq. own_after: this
 // home's own changes stamped after it are not in the saved world (it crashed): send them back.
-message Have { map<string, uint64> seen = 1; Stamp own_after = 2; int64 wall_ms = 3; } // wall_ms: sender's clock, for skew warnings
+message Have {
+  map<string, uint64> seen = 1; Stamp own_after = 2;
+  int64 wall_ms = 3;           // The sender's clock, for skew warnings
+  bool report = 4;             // Only says what the sender holds, for trimming the log: no catch-up wanted
+}
 // Sync service to its game server: this change is saved in the log; the game can forget it.
 message Ack { int64 time_ms = 1; uint32 counter = 2; }
 message ChunkHash { string dimension = 1; sint32 x = 2; sint32 z = 3; bytes hash = 4; }
@@ -235,7 +239,9 @@ message Areas { repeated Area areas = 1; }
 // Every registered player's home, and this home's own id.
 message PlayerHomes { repeated PlayerHome homes = 1; string self_home = 2; }
 // To the home a player wants to move to; its host accepts with /dirtblock accept.
-message MoveAsk { bytes player_uuid = 1; string player_name = 2; string to_home = 3; string from_home = 4; }
+message MoveAsk { bytes player_uuid = 1; string player_name = 2; string to_home = 3; string from_home = 4;
+    uint32 hops = 5;   // Homes it has passed through: a home not linked to to_home passes it on, up to 3
+}
 
 // The home lost contact with every other home and its own internet is down: freeze the world
 // (on), or contact is back and missed changes are in: run again (off).
@@ -328,6 +334,7 @@ message Mobs {
   repeated MobState mobs = 3;        // Moved, changed or handed over since the last batch
   repeated ChunkMobs lists = 4;      // Everything in these chunks: copies not listed are removed
   repeated MobGone gone = 5;
+  bool stopped = 6;                  // Sent by the sync service: this home's game server stopped, after its last lists
 }
 message MobState {
   bytes mob_id = 1;
@@ -338,9 +345,10 @@ message MobState {
   string to = 10;                    // Handed over: the home that runs it from now on
   bool pushed = 11;                  // A player here changed a copy (sheared, named, fed): take this data
   uint64 tick = 12;
+  bool ridden = 13;                  // A player at the sending home rides it: that home moves it
 }
 message ChunkMobs { int32 x = 1; int32 z = 2; repeated bytes mob_ids = 3; bool last = 4; }
-message MobGone { bytes mob_id = 1; bool died = 2; }
+message MobGone { bytes mob_id = 1; bool died = 2; bool taken = 3; } // taken: removed by a player at a home that held a copy
 
 // A hit, decided by the target's home: the player's own home, or the home running the mob.
 message Hit {
