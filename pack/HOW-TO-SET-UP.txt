@@ -117,6 +117,7 @@ EVERYDAY USE
     dirtblock status            Is this home connected, and who's playing elsewhere
     dirtblock hosts             The homes in the world, and any open votes
     dirtblock vote <id> yes     Vote on a new home or a new plugin (once you're in, you vote too)
+                                Press Tab after "vote " to fill in the id.
 
 
 IF SOMETHING GOES WRONG

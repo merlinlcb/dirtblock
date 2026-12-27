@@ -154,6 +154,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         getServer().getPluginManager().registerEvents(votes, this);
         getServer().getPluginManager().registerEvents(this, this);
         Bukkit.getScheduler().runTaskTimer(this, this::tick, 1L, 1L);
+        Bukkit.getScheduler().runTaskTimer(this, votes::askOpen, 40L, 100L); // open votes, for tab completion
         link.start();
     }
 
@@ -309,6 +310,41 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             }
             default -> {}
         }
+    }
+
+    private static final List<String> SUBCOMMANDS = List.of(
+            "status", "vote", "plugins", "propose", "hosts", "invite", "join", "unhost", "clashes", "restore",
+            "check", "nightly", "backup", "rollback", "maintenance", "claim", "unclaim", "areas", "accept",
+            "decline", "homeof", "snapshot", "say", "getblock", "setblock", "drop");
+
+    @Override
+    public List<String> onTabComplete(CommandSender sender, Command command, String label, String[] args) {
+        if (command.getName().equalsIgnoreCase("reregister")) return List.of();
+        if (args.length == 0) return List.of();
+        String last = args[args.length - 1].toLowerCase();
+        List<String> options = tabOptions(sender, args);
+        if (options == null) return null; // player names
+        return options.stream().filter(o -> o.toLowerCase().startsWith(last)).toList();
+    }
+
+    /** What may go in the last word. null means online player names (the server's default). */
+    private List<String> tabOptions(CommandSender sender, String[] args) {
+        int n = args.length;
+        if (n == 1) return SUBCOMMANDS;
+        String sub = args[0].toLowerCase();
+        boolean console = !(sender instanceof Player);
+        // From the console, the plugin and host commands end in "as <player>"
+        if (console && n >= 3 && args[n - 2].equalsIgnoreCase("as")) return null;
+        return switch (sub) {
+            case "vote" -> n == 2 ? votes.openIds() : n == 3 ? List.of("yes", "no") : n == 4 && console ? List.of("as") : List.of();
+            case "plugins" -> n == 2 ? List.of("retry") : n == 3 && args[1].equalsIgnoreCase("retry") ? votes.openIds() : List.of();
+            case "propose" -> n == 2 ? List.of("remove") : List.of();
+            case "restore" -> n == 3 ? List.of("kept", "lost") : List.of();
+            case "rollback" -> n == 2 ? List.of("latest") : List.of();
+            case "invite", "unhost", "claim", "join" -> console && n >= 3 ? List.of("as") : List.of();
+            case "accept", "decline", "homeof" -> n == 2 ? null : List.of();
+            default -> List.of();
+        };
     }
 
     @Override
@@ -578,6 +614,12 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 org.bukkit.World w = Bukkit.getWorlds().getFirst();
                 runners.status(new Runners.Key(w, Integer.parseInt(args[1]), Integer.parseInt(args[2])))
                         .forEach(sender::sendMessage);
+            }
+            case "complete" -> { // complete <words...>: what Tab offers for the last word ("_" stands for an empty one). For tests.
+                String[] w = java.util.Arrays.copyOfRange(args, 1, args.length);
+                if (w.length > 0 && w[w.length - 1].equals("_")) w[w.length - 1] = "";
+                List<String> o = onTabComplete(sender, command, label, w);
+                sender.sendMessage("Tab offers: " + (o == null ? "(player names)" : String.join(",", o)));
             }
             case "mobs" -> mobs.list().forEach(sender::sendMessage);
             case "tabtest" -> sender.sendMessage(remote.tabTest());

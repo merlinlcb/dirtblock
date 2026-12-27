@@ -44,6 +44,8 @@ final class PluginVotes implements Listener {
     private final Map<Integer, CommandSender> askers = new HashMap<>();
     private int nextId = 1;
     private boolean loaded;
+    /** Votes still open, as "<short id> <what it is>", refreshed from the sync service every few seconds. */
+    private volatile java.util.List<String> openVotes = java.util.List.of();
 
     PluginVotes(DirtblockPlugin plugin) {
         this.plugin = plugin;
@@ -72,7 +74,24 @@ final class PluginVotes implements Listener {
         plugin.link().send(Envelope.newBuilder().setRequest(PluginRequest.newBuilder().setKind("ready").setVersion(Bukkit.getMinecraftVersion())).build(), true); // never spooled for a later start
     }
 
+    /** Ask the sync service which votes are open, for tab completion (the answer comes as a notice). */
+    void askOpen() {
+        if (plugin.link().connected()) {
+            plugin.link().send(Envelope.newBuilder().setRequest(PluginRequest.newBuilder().setKind("open")).build(), true);
+        }
+    }
+
+    /** The short ids of the open votes, for tab completion. */
+    java.util.List<String> openIds() {
+        return openVotes.stream().map(v -> v.split(" ", 2)[0]).toList();
+    }
+
     void receive(PluginNotice n) {
+        if (n.getOpenAnswer()) {
+            openVotes = java.util.List.copyOf(n.getOpenVotesList());
+            return;
+        }
+        if (n.getRequestId() == 0 && !n.getLinesList().isEmpty()) askOpen(); // a new proposal or vote: refresh soon
         for (com.merlinlcb.dirtblock.proto.ClashProposal p : n.getRestoreList()) plugin.clashes().approved(p);
         CommandSender to = n.getRequestId() == 0 ? null : askers.remove(n.getRequestId());
         for (String line : n.getLinesList()) {

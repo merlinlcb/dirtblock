@@ -1089,6 +1089,32 @@ impl Hub {
     fn request(&self, st: &mut State, r: pb::PluginRequest) {
         let id = r.request_id;
         let lines = match r.kind.as_str() {
+            "open" => {
+                // The votes still open, for the game's tab completion. Asked every few seconds.
+                let now = hlc::wall_ms();
+                let mut open: Vec<String> = Vec::new();
+                for (h, e) in &st.registry.entries {
+                    if e.status == Status::Pending && now <= e.proposal.expires_at {
+                        open.push(format!("{} plugin: {}", plugins::short(h), Self::title(&e.proposal)));
+                    }
+                }
+                for (h, e) in &st.registry.book.proposals {
+                    if st.registry.book.status(h) == hosts::Status::Pending {
+                        open.push(format!("{} host list: {}", plugins::short(h), e.list.reason));
+                    }
+                }
+                for (h, e) in &st.registry.clashes {
+                    if matches!(e.status, Status::Pending) && now <= e.proposal.expires_at {
+                        open.push(format!("{} clash", plugins::short(h)));
+                    }
+                }
+                open.sort();
+                if st.game.is_some() {
+                    let n = pb::PluginNotice { request_id: id, open_votes: open, open_answer: true, ..Default::default() };
+                    Self::send_game(st, &Envelope { body: Some(Body::Notice(n)) });
+                }
+                return;
+            }
             "ready" => {
                 st.installer.ready();
                 if !r.version.is_empty() {

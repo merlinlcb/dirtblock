@@ -216,6 +216,8 @@ Every home runs the same extra plugins. A plugin goes in or out only by a vote o
 - `/dirtblock vote <id> yes|no` votes for this home. `/dirtblock plugins` lists proposals and
   what is installed here. `/dirtblock plugins retry <id>` tries again a plugin that crashed here.
 - From the console add `as <player>`, naming an op.
+- Tab completes the subcommands, and after `/dirtblock vote` it offers the ids of the votes still
+  open (plugins, host lists and clashes), then `yes`/`no`. The list is fresh within about 5 seconds.
 - A proposal passes with a yes from a majority of hosts (see "Hosts and invites"), cast by at
   least two different opped players, within 7 days. The proposing home votes yes. A later vote
   from a home replaces its earlier one.

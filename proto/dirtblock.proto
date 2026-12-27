@@ -330,6 +330,8 @@ message PluginNotice {
   bool make_snapshot = 4;             // Save the world and zip it as a world copy for joining homes
   string install_zip = 5;             // A world copy to put in place at the next start (an absolute path)
   map<string, uint64> install_covers = 6; // What that copy holds from each home: its applied.properties
+  repeated string open_votes = 7;     // Answer to "open": each open vote as "<short id> <what it is>", for tab completion
+  bool open_answer = 8;              // This notice answers "open" (open_votes may be empty)
 }
 
 // Mobs (and other shared entities) in the chunks one home runs. The home of the nearest player
