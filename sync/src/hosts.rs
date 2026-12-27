@@ -388,7 +388,7 @@ pub fn load(dir: &Path) -> Result<Option<Vec<HostList>>> {
 
 // ---- Invite codes ----
 //
-// Bytes: [1][secret 10] then up to 3 hosts: [key 32][n][n × (ipv4 4, port 2)], written in a
+// Bytes: [2][secret 10] then up to 3 hosts: [key 32][n][n × (family 4|6, ip 4|16, port 2)], in a
 // base32 alphabet with no look-alike letters, so it can be read aloud or typed.
 
 const ALPHABET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
@@ -434,26 +434,37 @@ pub struct Code {
 }
 
 pub fn encode_code(c: &Code) -> String {
-    let mut b = vec![1u8];
+    let mut b = vec![2u8];
     b.extend_from_slice(&c.secret);
     for (k, addrs) in c.hosts.iter().take(3) {
         b.extend_from_slice(k.as_bytes());
-        let v4: Vec<_> = addrs.iter().filter_map(|a| match a {
-            std::net::SocketAddr::V4(a) => Some(*a),
-            _ => None,
-        }).take(1).collect();
-        b.push(v4.len() as u8);
-        for a in v4 {
-            b.extend_from_slice(&a.ip().octets());
+        // One address of each family at most, IPv4 first, to keep the code short.
+        let v4 = addrs.iter().find(|a| a.is_ipv4());
+        let v6 = addrs.iter().find(|a| a.is_ipv6());
+        let pick: Vec<_> = v4.into_iter().chain(v6).collect();
+        b.push(pick.len() as u8);
+        for a in pick {
+            match a {
+                std::net::SocketAddr::V4(a) => {
+                    b.push(4);
+                    b.extend_from_slice(&a.ip().octets());
+                }
+                std::net::SocketAddr::V6(a) => {
+                    b.push(6);
+                    b.extend_from_slice(&a.ip().octets());
+                }
+            }
             b.extend_from_slice(&a.port().to_be_bytes());
         }
     }
     b32(&b)
 }
 
+/// Reads version 2 codes (each address tagged 4 or 6) and the older version 1 (IPv4 only).
 pub fn decode_code(s: &str) -> Option<Code> {
     let b = unb32(s)?;
-    if b.first() != Some(&1) || b.len() < 1 + SECRET_LEN + 33 {
+    let ver = *b.first()?;
+    if !(ver == 1 || ver == 2) || b.len() < 1 + SECRET_LEN + 33 {
         return None;
     }
     let secret = b[1..1 + SECRET_LEN].to_vec();
@@ -465,10 +476,23 @@ pub fn decode_code(s: &str) -> Option<Code> {
         i += 33;
         let mut addrs = Vec::new();
         for _ in 0..n {
-            let a = b.get(i..i + 6)?;
-            let ip = std::net::Ipv4Addr::new(a[0], a[1], a[2], a[3]);
-            addrs.push(std::net::SocketAddr::from((ip, u16::from_be_bytes([a[4], a[5]]))));
-            i += 6;
+            let fam = if ver == 1 { 4 } else { let f = *b.get(i)?; i += 1; f };
+            let ip: std::net::IpAddr = match fam {
+                4 => {
+                    let a: [u8; 4] = b.get(i..i + 4)?.try_into().ok()?;
+                    i += 4;
+                    a.into()
+                }
+                6 => {
+                    let a: [u8; 16] = b.get(i..i + 16)?.try_into().ok()?;
+                    i += 16;
+                    a.into()
+                }
+                _ => return None,
+            };
+            let p = b.get(i..i + 2)?;
+            i += 2;
+            addrs.push(std::net::SocketAddr::new(ip, u16::from_be_bytes([p[0], p[1]])));
         }
         hosts.push((k, addrs));
     }
@@ -627,5 +651,24 @@ mod tests {
         assert_eq!(decode_code(&s), Some(c.clone()));
         assert_eq!(decode_code(&s.to_uppercase()), Some(c));
         assert_eq!(decode_code("hello"), None);
+    }
+
+    #[test]
+    fn codes_carry_ipv6() {
+        let k = SecretKey::generate();
+        let c = Code {
+            secret: vec![3; SECRET_LEN],
+            hosts: vec![(k.public(), vec!["10.0.0.5:40101".parse().unwrap(), "[2001:db8::7]:40101".parse().unwrap()])],
+        };
+        assert_eq!(decode_code(&encode_code(&c)), Some(c));
+        let only6 = Code { secret: vec![3; SECRET_LEN], hosts: vec![(k.public(), vec!["[fd00::1]:9".parse().unwrap()])] };
+        assert_eq!(decode_code(&encode_code(&only6)), Some(only6));
+        // A version 1 code (IPv4 only, no family byte) still reads.
+        let mut v1 = vec![1u8];
+        v1.extend_from_slice(&[3; SECRET_LEN]);
+        v1.extend_from_slice(k.public().as_bytes());
+        v1.extend_from_slice(&[1, 10, 0, 0, 5, 0x9c, 0xa5]);
+        let d = decode_code(&b32(&v1)).unwrap();
+        assert_eq!(d.hosts[0].1, vec!["10.0.0.5:40101".parse::<std::net::SocketAddr>().unwrap()]);
     }
 }
