@@ -13,7 +13,7 @@ S=dist/dirtblock-home
 [ -d "$S" ] && find "$S" -mindepth 1 -delete
 mkdir -p "$S/plugins"
 cp $JAR "$S/plugins/"
-cp $LIN $WIN pack/dirtblock-sync.toml pack/start-windows.bat pack/start-linux.sh pack/server-icon.png "$S/"
+cp $LIN $WIN pack/dirtblock-sync.toml pack/start-windows.bat pack/start-linux.sh pack/server-icon.png pack/server.properties "$S/"
 sed 's/$/\r/' pack/HOW-TO-SET-UP.txt > "$S/HOW-TO-SET-UP.txt"
 chmod +x "$S/dirtblock-sync" "$S/start-linux.sh"
 rm -f dist/dirtblock-home.zip

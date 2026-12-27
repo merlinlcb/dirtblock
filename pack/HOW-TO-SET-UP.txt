@@ -19,6 +19,7 @@ WHAT'S IN THIS ZIP
   start-linux.sh                Starts everything on Linux
   HOW-TO-SET-UP.txt             This file
   server-icon.png               The picture next to the server in the multiplayer list
+  server.properties             Minecraft settings (only the server name; the rest fills in itself)
 
 
 STEP 1: INSTALL JAVA 25
