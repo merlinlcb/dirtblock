@@ -118,6 +118,7 @@ final class LocalWatcher implements Listener {
         boolean refresh = tick % 40 == 0;
         boolean gear = tick % 5 == 0;
         for (Player p : Bukkit.getOnlinePlayers()) {
+            if (p.isDead()) continue; // on the respawn screen: other homes showed the death; nothing to place
             UUID id = p.getUniqueId();
             Location l = p.getLocation();
             PlayerPose pose = PlayerPose.newBuilder()
@@ -172,6 +173,26 @@ final class LocalWatcher implements Listener {
                 .setChat(ChatMessage.newBuilder().setText(text).setPlayerName(name));
         if (id != null) c.setPlayerId(Ids.bytes(id));
         plugin.link().send(Envelope.newBuilder().setChange(c).build(), false);
+    }
+
+    /** A player here was hurt: other homes play the flash and the sound on their mannequin. */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onHurt(EntityDamageEvent e) {
+        if (!(e.getEntity() instanceof Player p) || e.getFinalDamage() <= 0) return;
+        if (p.getScoreboardTags().contains(RemotePlayers.TAG)) return;
+        action(p, "hurt:" + e.getCause().name());
+    }
+
+    /** A player here died: other homes play the death on their mannequin. */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onPlayerDeath(org.bukkit.event.entity.PlayerDeathEvent e) {
+        action(e.getPlayer(), "death");
+    }
+
+    private void action(Player p, String action) {
+        plugin.link().send(Envelope.newBuilder().setAction(PlayerAction.newBuilder()
+                .setPlayerId(Ids.bytes(p.getUniqueId())).setAction(action)
+                .setTick(Bukkit.getCurrentTick())).build(), true);
     }
 
     /** Remote players can't be hurt here: they are only pictures of someone elsewhere. */

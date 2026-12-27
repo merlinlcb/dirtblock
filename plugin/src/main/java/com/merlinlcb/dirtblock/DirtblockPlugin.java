@@ -560,6 +560,15 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                         .setPose("STANDING").setGameMode(args[5].toUpperCase())).build(), true);
                 sender.sendMessage("Sent pose for " + args[1]);
             }
+            // Test only: testaction <uuid> <action>, as if that player here swung, was hurt ("hurt:FALL") or died.
+            case "testaction" -> {
+                if (args.length < 3 || sender instanceof Player) return false;
+                UUID u = Ids.parse(args[1]);
+                if (u == null) return false;
+                link.send(Envelope.newBuilder().setAction(com.merlinlcb.dirtblock.proto.PlayerAction.newBuilder()
+                        .setPlayerId(Ids.bytes(u)).setAction(args[2])).build(), true);
+                sender.sendMessage("Sent action " + args[2] + " for " + args[1]);
+            }
             // Test only: what each mob is after.
             case "mobtargets" -> {
                 if (sender instanceof Player) return false;

@@ -140,7 +140,10 @@ final class Clashes implements Listener {
                 if (f != null && f[7].equals(fmt(cur.stamp())))
                     update(b, f, bc.getNewState(), rs, f[8], parseStamp(f[9]), !f[10].isEmpty());
             }
-            SharedContainers.setQuietly(b, Bukkit.createBlockData(bc.getNewState()));
+            org.bukkit.block.data.BlockData want = Bukkit.createBlockData(bc.getNewState());
+            boolean physics = (SharedContainers.redstone(want) || SharedContainers.redstone(b.getBlockData()))
+                    && plugin.runners().runsHere(b);
+            SharedContainers.setQuietly(b, want, physics);
             plugin.stamps().put(b, new BlockStamps.Rec(rs, null, theirDrops));
             if (!bc.getBlockEntity().isEmpty()) {
                 org.bukkit.inventory.Inventory inv = SharedContainers.inventory(b);

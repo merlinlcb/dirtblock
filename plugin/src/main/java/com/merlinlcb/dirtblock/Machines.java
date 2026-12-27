@@ -140,6 +140,13 @@ final class Machines implements Listener {
         for (BlockState s : e.getBlocks()) plugin.watcher().touch(s.getBlock(), null);
     }
 
+    /** Wire, lamps, repeaters, torches, powered doors: the home running the chunk shares the result. */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void powered(org.bukkit.event.block.BlockRedstoneEvent e) {
+        if (e.getOldCurrent() == e.getNewCurrent() || !runners.runsHere(e.getBlock())) return;
+        plugin.watcher().touch(e.getBlock(), null);
+    }
+
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void moistened(MoistureChangeEvent e) { plugin.watcher().touch(e.getBlock(), null); }
 

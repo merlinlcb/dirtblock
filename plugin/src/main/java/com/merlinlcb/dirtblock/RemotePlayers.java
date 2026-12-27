@@ -12,6 +12,8 @@ import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.entity.Entity;
+import org.bukkit.Sound;
+import org.bukkit.SoundCategory;
 import org.bukkit.entity.Mannequin;
 import org.bukkit.entity.Mob;
 import org.bukkit.entity.Player;
@@ -322,6 +324,15 @@ final class RemotePlayers implements Listener {
         switch (a.getAction()) {
             case "swing" -> m.swingMainHand();
             case "swing_off" -> m.swingOffHand();
+            case "death" -> {
+                // The mannequin really dies here (the tilt and the puff), dropping nothing (onDeath);
+                // the player's next pose, after they respawn, makes a new one.
+                shown.remove(id);
+                m.getWorld().playSound(m.getLocation(), Sound.ENTITY_PLAYER_DEATH, SoundCategory.PLAYERS, 1, 1);
+                m.getEquipment().clear();
+                m.setInvulnerable(false);
+                m.setHealth(0);
+            }
             case "equipment" -> {
                 ItemStack[] items = ItemStack.deserializeItemsFromBytes(a.getEquipment().toByteArray());
                 if (items.length < 6) return;
@@ -333,8 +344,34 @@ final class RemotePlayers implements Listener {
                 eq.setLeggings(items[4]);
                 eq.setBoots(items[5]);
             }
-            default -> {}
+            default -> {
+                if (a.getAction().startsWith("hurt:")) {
+                    m.playHurtAnimation(0);
+                    m.getWorld().playSound(m.getLocation(), hurtSound(a.getAction().substring(5)), SoundCategory.PLAYERS, 1, 1);
+                }
+            }
         }
+    }
+
+    /** The sound a player makes when hurt this way (the mannequin itself is silent). */
+    static Sound hurtSound(String cause) {
+        return switch (cause) {
+            case "FIRE", "FIRE_TICK", "LAVA", "HOT_FLOOR", "CAMPFIRE" -> Sound.ENTITY_PLAYER_HURT_ON_FIRE;
+            case "DROWNING" -> Sound.ENTITY_PLAYER_HURT_DROWN;
+            case "FREEZE" -> Sound.ENTITY_PLAYER_HURT_FREEZE;
+            case "FALL" -> Sound.ENTITY_PLAYER_BIG_FALL;
+            case "CONTACT" -> Sound.ENTITY_PLAYER_HURT_SWEET_BERRY_BUSH;
+            default -> Sound.ENTITY_PLAYER_HURT;
+        };
+    }
+
+    /** A mannequin's death (above) leaves nothing behind. */
+    @org.bukkit.event.EventHandler
+    public void onDeath(org.bukkit.event.entity.EntityDeathEvent e) {
+        if (!e.getEntity().getScoreboardTags().contains(TAG)) return;
+        e.getDrops().clear();
+        e.setDroppedExp(0);
+        e.setShouldPlayDeathSound(false); // played above
     }
 
     /** A home left: remove everyone who was playing there. */

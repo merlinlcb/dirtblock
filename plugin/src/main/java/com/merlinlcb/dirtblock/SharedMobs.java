@@ -33,6 +33,7 @@ import org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason;
 import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityCombustEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
+import org.bukkit.Sound;
 import org.bukkit.event.entity.EntityDropItemEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.EntityRemoveEvent;
@@ -550,6 +551,7 @@ final class SharedMobs implements Listener {
         if (!dying.contains(e.getEntity().getUniqueId()) && !isCopy(e.getEntity())) return;
         e.getDrops().clear();
         e.setDroppedExp(0);
+        if (!e.getEntity().isSilent()) e.setShouldPlayDeathSound(true); // set to 0 health here, not killed by a hit
     }
 
     // ---- another home runs: follow it -----------------------------------------------------
@@ -650,7 +652,11 @@ final class SharedMobs implements Listener {
         double max = le.getAttribute(Attribute.MAX_HEALTH) == null ? 20 : le.getAttribute(Attribute.MAX_HEALTH).getValue();
         double h = Math.min(s.getHealth(), max);
         if (h > 0 && Math.abs(le.getHealth() - h) > 0.01) {
-            if (h < le.getHealth()) le.playHurtAnimation(0);
+            if (h < le.getHealth()) {
+                le.playHurtAnimation(0);
+                Sound hurt = le.getHurtSound();
+                if (hurt != null && !le.isSilent()) le.getWorld().playSound(le, hurt, 1, 1);
+            }
             le.setHealth(h);
         }
     }

@@ -839,12 +839,31 @@ final class SharedContainers implements Listener {
      * spills them; the home where it was broken shares its own drops, so here they must not spill.
      */
     static void setQuietly(Block b, org.bukkit.block.data.BlockData data) {
+        setQuietly(b, data, false);
+    }
+
+    /**
+     * physics: also tell the neighbours, as a player's change would. The home running the chunk
+     * does this for redstone parts changed at another home (a lever flipped there), so the
+     * circuit runs here and the result is shared (Machines.powered).
+     */
+    static void setQuietly(Block b, org.bukkit.block.data.BlockData data, boolean physics) {
         if (b.getType() != data.getMaterial()) {
             org.bukkit.block.BlockState st = b.getState(false);
             if (st instanceof org.bukkit.inventory.BlockInventoryHolder h) h.getInventory().clear();
             if (st instanceof org.bukkit.block.Campfire c) for (int i = 0; i < c.getSize(); i++) c.setItem(i, null);
         }
-        b.setBlockData(data, false);
+        b.setBlockData(data, physics);
+    }
+
+    /** A block that gives, carries or takes redstone power. */
+    static boolean redstone(org.bukkit.block.data.BlockData d) {
+        if (d instanceof org.bukkit.block.data.Powerable || d instanceof org.bukkit.block.data.AnaloguePowerable) return true;
+        return switch (d.getMaterial()) {
+            case REDSTONE_BLOCK, REDSTONE_TORCH, REDSTONE_WALL_TORCH, REDSTONE_LAMP, REDSTONE_WIRE,
+                 PISTON, STICKY_PISTON, TNT, NOTE_BLOCK -> true;
+            default -> false;
+        };
     }
 
     /** Test helper: what a container holds, as "slot:item:count" words. */
