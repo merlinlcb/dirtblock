@@ -59,13 +59,6 @@ final class ChunkChecker {
 
     /** Containers changed by a player this recently are left out: the change may still be on its way. */
     private static final long CONTAINER_SETTLE_MS = 15_000;
-    private static final Set<org.bukkit.Material> MACHINES = java.util.EnumSet.of(
-            org.bukkit.Material.HOPPER, org.bukkit.Material.DROPPER, org.bukkit.Material.DISPENSER,
-            org.bukkit.Material.CRAFTER, org.bukkit.Material.FURNACE, org.bukkit.Material.BLAST_FURNACE,
-            org.bukkit.Material.SMOKER, org.bukkit.Material.BREWING_STAND);
-    private static final org.bukkit.block.BlockFace[] SIDES = {
-            org.bukkit.block.BlockFace.UP, org.bukkit.block.BlockFace.DOWN, org.bukkit.block.BlockFace.NORTH,
-            org.bukkit.block.BlockFace.SOUTH, org.bukkit.block.BlockFace.EAST, org.bukkit.block.BlockFace.WEST};
 
     /** A container's contents and the stamp of the last player change to them. */
     record Held(int index, ByteString items, Stamp stamp, String seen) {}
@@ -317,17 +310,10 @@ final class ChunkChecker {
         }
     }
 
-    /** Next to a hopper or other machine, contents move by themselves at every home. */
-    private static boolean nearMachine(Block b) {
-        if (MACHINES.contains(b.getType())) return true;
-        for (org.bukkit.block.BlockFace f : SIDES) if (MACHINES.contains(b.getRelative(f).getType())) return true;
-        return false;
-    }
-
     /**
      * Another home's container contents: keep the ones with the later stamp. Equal stamps with
      * different contents (two changes landed in different slots) go to the home whose id sorts
-     * first, except next to machines, whose contents drift by themselves.
+     * first.
      */
     private int mendContainers(Chunk c, ChunkSections cs, String me) {
         long cutoff = System.currentTimeMillis() - CONTAINER_SETTLE_MS;
@@ -350,7 +336,7 @@ final class ChunkChecker {
                 if (cmp > 0) plugin.containers().stamps().put(b, new BlockStamps.Rec(theirs, null, List.of()));
                 continue;
             }
-            if (!(cmp > 0 || (cmp == 0 && theyWinTies && !nearMachine(b)))) continue;
+            if (!(cmp > 0 || (cmp == 0 && theyWinTies))) continue;
             plugin.containers().sendPending(b);
             String was = SharedContainers.dump(b);
             org.bukkit.inventory.ItemStack[] items = org.bukkit.inventory.ItemStack.deserializeItemsFromBytes(t.getItems().toByteArray());

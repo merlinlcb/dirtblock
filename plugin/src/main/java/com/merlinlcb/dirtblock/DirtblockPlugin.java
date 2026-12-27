@@ -38,6 +38,10 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private SharedContainers containers;
     private PlayerSaves saves;
     private Dupes dupes;
+    private Runners runners;
+    private SharedMobs mobs;
+    private Combat combat;
+    private Machines machines;
     private volatile boolean reconnected;
     private boolean wasConnected;
     boolean debug;
@@ -52,6 +56,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     SharedContainers containers() { return containers; }
     PlayerSaves saves() { return saves; }
     Dupes dupes() { return dupes; }
+    Runners runners() { return runners; }
+    SharedMobs mobs() { return mobs; }
 
     @Override
     public void onEnable() {
@@ -94,6 +100,13 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         getServer().getPluginManager().registerEvents(containerStamps, this);
         getServer().getPluginManager().registerEvents(containers, this);
         getServer().getPluginManager().registerEvents(saves, this);
+        runners = new Runners(this);
+        mobs = new SharedMobs(this, runners);
+        combat = new Combat(this, runners, mobs);
+        machines = new Machines(this, runners);
+        getServer().getPluginManager().registerEvents(mobs, this);
+        getServer().getPluginManager().registerEvents(combat, this);
+        getServer().getPluginManager().registerEvents(machines, this);
         votes = new PluginVotes(this);
         getServer().getPluginManager().registerEvents(votes, this);
         getServer().getPluginManager().registerEvents(this, this);
@@ -154,6 +167,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             watcher.resendAll();
             world.linkUp();
             votes.linkUp();
+            runners.resendAnchors();
         }
         Envelope env;
         int n = 0;
@@ -166,6 +180,11 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         }
         watcher.tick(Bukkit.getCurrentTick());
         if (Bukkit.getCurrentTick() % 20 == 0) world.tick();
+        mobs.tick(Bukkit.getCurrentTick());
+        if (Bukkit.getCurrentTick() % 20 == 0) {
+            runners.tick();
+            combat.tick();
+        }
         if (Bukkit.getCurrentTick() % 10 == 5) checker.tick();
         if (Bukkit.getCurrentTick() % 100 == 50) saves.tick();
         if (Bukkit.getCurrentTick() % 1200 == 600) containers.sweep();
@@ -178,7 +197,12 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             case POSE -> remote.pose(env.getPose());
             case ACTION -> remote.action(env.getAction());
             case PRESENCE -> remote.presence(env.getPresence());
-            case GOODBYE -> remote.homeGone(env.getGoodbye().getHomeId());
+            case GOODBYE -> {
+                remote.homeGone(env.getGoodbye().getHomeId());
+                runners.homeGone(env.getGoodbye().getHomeId());
+            }
+            case MOBS -> mobs.receive(env.getMobs());
+            case HIT -> combat.receive(env.getHit());
             case HELLO -> hlc.setHomeId(env.getHello().getHomeId());
             case CHECK -> checker.receive(env.getCheck());
             case SECTIONS -> checker.receive(env.getSections());
@@ -232,6 +256,9 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 sender.sendMessage("Changes: " + link.unsaved() + " waiting for the sync service, " + replayed + " of our own made again after a crash");
                 saves.status().forEach(sender::sendMessage);
                 sender.sendMessage(dupes.status(0).getFirst());
+                mobs.status().forEach(sender::sendMessage);
+                sender.sendMessage(combat.status());
+                sender.sendMessage(machines.status());
             }
             // Test helpers: act as if a player had placed a block or chatted.
             case "setblock" -> {
@@ -341,6 +368,21 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 watcher.sendChat(id, sender.getName(), text);
                 getServer().sendMessage(Component.text("<" + sender.getName() + "> " + text));
             }
+            // Stage 5 test helpers.
+            case "anchor" -> {
+                // anchor <name> <x> <y> <z> | anchor <name> remove: a stand-in player for choosing runners
+                org.bukkit.World w = Bukkit.getWorlds().getFirst();
+                org.bukkit.Location at = args.length >= 5 ? new org.bukkit.Location(w, Double.parseDouble(args[2]),
+                        Double.parseDouble(args[3]), Double.parseDouble(args[4])) : null;
+                sender.sendMessage(runners.anchor(args[1], at));
+            }
+            case "runner" -> {
+                org.bukkit.World w = Bukkit.getWorlds().getFirst();
+                runners.status(new Runners.Key(w, Integer.parseInt(args[1]), Integer.parseInt(args[2])))
+                        .forEach(sender::sendMessage);
+            }
+            case "mobs" -> mobs.list().forEach(sender::sendMessage);
+            case "hit" -> sender.sendMessage(combat.testHit(java.util.UUID.fromString(args[1]), Float.parseFloat(args[2])));
             case "propose", "vote", "plugins" -> { return votes.command(sender, sub, args); }
             default -> { return false; }
         }

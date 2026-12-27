@@ -221,8 +221,9 @@ final class LocalWatcher implements Listener {
     }
 
     // The world changing blocks by itself at this home: explosions, fire, melting and freezing,
-    // falling sand, endermen, trampled farmland, pistons. Growth and spreading (crops, grass) are
-    // left out: they happen at every home on their own, and sharing them would double them.
+    // falling sand, endermen, trampled farmland, pistons. Only the home that runs the chunk lets
+    // these happen (Machines cancels them elsewhere), so each is shared once. Growth and spreading
+    // are shared by Machines.
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityExplode(EntityExplodeEvent e) {

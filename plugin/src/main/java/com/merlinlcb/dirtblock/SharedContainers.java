@@ -44,8 +44,9 @@ import java.util.UUID;
  * both keep it and the duplicate is logged ({@link Dupes}). Both homes see the same two stamps, so
  * exactly one of them acts.
  * <p>
- * Hoppers, furnaces smelting and other machines run at every home on their own, so what they do
- * is not sent; chunk checks compare container contents and mend any that drifted.
+ * Hoppers, furnaces and other machines run only at the chunk's runner ({@link Machines}); what
+ * they move is sent like a player's change, with taker "machine". Chunk checks compare container
+ * contents and mend any that drifted.
  */
 final class SharedContainers implements Listener {
     /** How long this home remembers its own takes, to settle clashes with changes that arrive late. */
@@ -67,7 +68,8 @@ final class SharedContainers implements Listener {
     /** A change made here: when, where the items went or came from, and the count of each kind (out < 0). */
     private record Op(Stamp stamp, String taker, List<Kind> net, long at) {}
 
-    private record Pending(Block block, ItemStack[] before, String taker) {}
+    /** fixSlot/fixAmount: see {@link #capture(Block, String, ItemStack)}. */
+    private record Pending(Block block, ItemStack[] before, String taker, int fixSlot, int fixAmount) {}
 
     private final DirtblockPlugin plugin;
     private final BlockStamps stamps;
@@ -242,14 +244,29 @@ final class SharedContainers implements Listener {
      * About to change this container (events fire before the change): note what it holds now.
      * The difference is sent at the start of the next tick, before hoppers and furnaces run.
      */
-    void capture(Block b, String taker) {
+    void capture(Block b, String taker) { capture(b, taker, null); }
+
+    /**
+     * As above, for the source of an item move. While a hopper's move event runs, Paper shrinks
+     * the source stack to the amount being moved and grows it back afterwards, so the slot reads
+     * wrong now: remember it and work out its real "before" at flush, from what is left plus the
+     * amount moved. A hopper takes from the first slot it can, so that is the first slot holding
+     * just the moved amount.
+     */
+    void capture(Block b, String taker, ItemStack moved) {
         Key k = Key.of(b);
         if (!pending.containsKey(k)) {
             Inventory inv = inventory(b);
             if (inv == null) return;
             ItemStack[] before = inv.getContents();
-            for (int i = 0; i < before.length; i++) if (before[i] != null) before[i] = before[i].clone();
-            pending.put(k, new Pending(b, before, taker));
+            int fix = -1;
+            for (int i = 0; i < before.length; i++) {
+                if (before[i] == null) continue;
+                before[i] = before[i].clone();
+                if (fix < 0 && moved != null && before[i].isSimilar(moved)
+                        && before[i].getAmount() == moved.getAmount()) fix = i;
+            }
+            pending.put(k, new Pending(b, before, taker, fix, fix < 0 ? 0 : moved.getAmount()));
         }
         if (!flushScheduled) {
             flushScheduled = true;
@@ -278,6 +295,10 @@ final class SharedContainers implements Listener {
             Inventory inv = inventory(p.block);
             if (inv == null) continue; // broken in the meantime: its contents dropped as items
             ItemStack[] now = inv.getContents();
+            if (p.fixSlot >= 0 && p.fixSlot < now.length && now[p.fixSlot] != null
+                    && now[p.fixSlot].isSimilar(p.before[p.fixSlot])) {
+                p.before[p.fixSlot].setAmount(now[p.fixSlot].getAmount() + p.fixAmount);
+            }
             ContainerChange.Builder cc = ContainerChange.newBuilder()
                     .setDimension(Ids.dimension(p.block.getWorld()))
                     .setX(p.block.getX()).setY(p.block.getY()).setZ(p.block.getZ())
@@ -358,6 +379,12 @@ final class SharedContainers implements Listener {
     }
 
     private void applyUnchecked(ContainerChange cc, Stamp rs, Block b, Inventory inv) {
+        if (plugin.debug) {
+            StringBuilder d = new StringBuilder("container " + where(b) + " by " + cc.getTaker() + ":");
+            for (SlotChange sc : cc.getSlotsList()) d.append(" ").append(sc.getSlot()).append("=").append(brief(item(sc.getOldItem())))
+                    .append(">").append(brief(item(sc.getNewItem())));
+            plugin.getLogger().info(d.toString());
+        }
         List<Kind> missing = new ArrayList<>();
         List<Kind> extra = new ArrayList<>();
         // Take out first, so items this change moves inside the container are not taken twice.
@@ -427,6 +454,8 @@ final class SharedContainers implements Listener {
         if (cur == null || Hlc.ORDER.compare(rs, cur.stamp()) > 0) stamps.put(b, new BlockStamps.Rec(rs, null, List.of()));
         if (done > 0 || rest.getSlotsCount() > 0) plugin.checker().containerChanged(b);
     }
+
+    private static String brief(ItemStack s) { return s == null ? "-" : s.getType().getKey().getKey() + ":" + s.getAmount(); }
 
     private static int max(Inventory inv, ItemStack kind) {
         return Math.max(1, Math.min(kind.getMaxStackSize(), inv.getMaxStackSize()));

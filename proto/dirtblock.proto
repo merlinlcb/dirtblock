@@ -108,14 +108,6 @@ message PlayerPresence {
   string skin_signature = 5;
   string home_id = 6;         // The home the player is connected to
 }
-message MobState {
-  bytes mob_id = 1; string run_by = 2; string dimension = 3;
-  double x = 4; double y = 5; double z = 6; bytes data = 7; uint64 tick = 8;
-}
-message Hit {
-  bytes hit_id = 1; bytes attacker_id = 2; bytes target_id = 3;
-  float damage = 4; string cause = 5;
-}
 
 // Protected area; released = true removes it
 message Claim {
@@ -166,6 +158,8 @@ message Envelope {
     PluginRequest request = 10;   // Game server to its own sync service only
     PluginNotice notice = 11;     // Sync service to its own game server only
     Ack ack = 12;                 // Sync service to its own game server only
+    Mobs mobs = 13;
+    Hit hit = 14;
   }
 }
 
@@ -232,3 +226,32 @@ message PluginRequest {
 }
 // Lines for the player who asked (request_id), or for every op (request_id 0)
 message PluginNotice { uint32 request_id = 1; repeated string lines = 2; }
+
+// Mobs (and other shared entities) in the chunks one home runs. The home of the nearest player
+// runs a chunk; the others keep frozen copies and follow these. Live: never stored.
+message Mobs {
+  string run_by = 1; string dimension = 2;
+  repeated MobState mobs = 3;        // Moved, changed or handed over since the last batch
+  repeated ChunkMobs lists = 4;      // Everything in these chunks: copies not listed are removed
+  repeated MobGone gone = 5;
+}
+message MobState {
+  bytes mob_id = 1;
+  double x = 2; double y = 3; double z = 4;
+  float yaw = 5; float pitch = 6; float head_yaw = 7;
+  float health = 8;
+  bytes data = 9;                    // The whole mob, when it is new to the others or handed over
+  string to = 10;                    // Handed over: the home that runs it from now on
+  bool pushed = 11;                  // A player here changed a copy (sheared, named, fed): take this data
+  uint64 tick = 12;
+}
+message ChunkMobs { int32 x = 1; int32 z = 2; repeated bytes mob_ids = 3; bool last = 4; }
+message MobGone { bytes mob_id = 1; bool died = 2; }
+
+// A hit, decided by the target's home: the player's own home, or the home running the mob.
+message Hit {
+  bytes hit_id = 1; bytes attacker_id = 2; bytes target_id = 3;
+  float damage = 4; string cause = 5; string dimension = 6;
+  double from_x = 7; double from_z = 8;   // Where the hit came from, for knockback
+  string target_home = 9;                 // Who decides it (empty: whoever runs the target)
+}

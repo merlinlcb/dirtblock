@@ -68,6 +68,7 @@ pub fn is_live(env: &Envelope) -> bool {
     matches!(
         env.body,
         Some(Body::Pose(_)) | Some(Body::Action(_)) | Some(Body::Presence(_)) | Some(Body::Check(_)) | Some(Body::Sections(_))
+            | Some(Body::Mobs(_)) | Some(Body::Hit(_))
     )
 }
 
@@ -329,7 +330,8 @@ impl Hub {
                 }
                 Self::send_game(&mut st, &env);
             }
-            Some(Body::Pose(_)) | Some(Body::Action(_)) | Some(Body::Check(_)) | Some(Body::Sections(_)) => {
+            Some(Body::Pose(_)) | Some(Body::Action(_)) | Some(Body::Check(_)) | Some(Body::Sections(_))
+            | Some(Body::Mobs(_)) | Some(Body::Hit(_)) => {
                 Self::send_game(&mut st, &env)
             }
             Some(Body::Goodbye(_)) => {

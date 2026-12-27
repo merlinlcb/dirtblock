@@ -39,6 +39,25 @@ final class RemotePlayers implements Listener {
     /** Read off the main thread too (a login is checked before the player joins). */
     private final Map<UUID, Info> info = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<UUID, Mannequin> shown = new HashMap<>();
+    /** Where each remote player is, shown here or not: the home of the nearest player runs each area. */
+    record Spot(String home, World world, double x, double y, double z) {}
+    private final Map<UUID, Spot> spots = new HashMap<>();
+
+    java.util.Collection<Spot> spots() { return spots.values(); }
+
+    /** The player a mannequin here stands for, or null if it is not one. */
+    UUID playerOf(Entity e) {
+        if (!(e instanceof Mannequin) || !e.getScoreboardTags().contains(TAG)) return null;
+        for (Map.Entry<UUID, Mannequin> m : shown.entrySet()) if (m.getValue().equals(e)) return m.getKey();
+        return null;
+    }
+
+    Mannequin mannequin(UUID id) {
+        Mannequin m = shown.get(id);
+        return m != null && m.isValid() ? m : null;
+    }
+
+    java.util.Collection<Mannequin> mannequins() { return shown.values(); }
 
     /** The home this player is playing at right now, if it is another one. Safe off the main thread. */
     String homeOf(UUID id) {
@@ -123,6 +142,7 @@ final class RemotePlayers implements Listener {
         if (id == null) return;
         if (!p.getOnline()) {
             if (info.remove(id) != null) refreshFooters();
+            spots.remove(id);
             despawn(id);
             return;
         }
@@ -142,6 +162,7 @@ final class RemotePlayers implements Listener {
         World w = Ids.world(p.getDimension());
         if (w == null) return;
         Location loc = new Location(w, p.getX(), p.getY(), p.getZ(), p.getHeadYaw(), p.getPitch());
+        spots.put(id, new Spot(i.home, w, p.getX(), p.getY(), p.getZ()));
         Mannequin m = shown.get(id);
         if (!w.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) {
             // Nobody here can see that spot; don't load chunks just to show them.
@@ -156,7 +177,8 @@ final class RemotePlayers implements Listener {
             m = w.spawn(loc, Mannequin.class, e -> {
                 e.setPersistent(false);
                 e.addScoreboardTag(TAG);
-                e.setInvulnerable(true);
+                // Not invulnerable: mobs here must be able to see and attack them. Damage is
+                // cancelled and sent to the player's own home (Combat).
                 e.setImmovable(true);
                 e.setGravity(false);
                 e.setSilent(true);
@@ -201,6 +223,7 @@ final class RemotePlayers implements Listener {
             Map.Entry<UUID, Info> e = it.next();
             if (e.getValue().home.equals(home)) {
                 despawn(e.getKey());
+                spots.remove(e.getKey());
                 it.remove();
             }
         }
@@ -212,12 +235,14 @@ final class RemotePlayers implements Listener {
         for (UUID id : shown.keySet().toArray(UUID[]::new)) despawn(id);
         boolean had = !info.isEmpty();
         info.clear();
+        spots.clear();
         if (had) refreshFooters();
     }
 
     /** A local player joined with the same account as a remote one. */
     void localJoined(UUID id) {
         if (info.remove(id) != null) refreshFooters();
+        spots.remove(id);
         despawn(id);
     }
 

@@ -4,8 +4,9 @@ One Minecraft world shared by several homes. Every home runs a full Paper server
 world; a small sync service links the homes and passes each change along.
 
 Built so far: movement, chat and block changes shared between homes (stage 1), catching up and
-clashes (stage 2), plugins by host vote (stage 3), and chests, drops and player inventories
-(stage 4). Players at other homes appear as Mannequins with their name and skin.
+clashes (stage 2), plugins by host vote (stage 3), chests, drops and player inventories
+(stage 4), and mobs, crops, machines and combat (stage 5).
+Players at other homes appear as Mannequins with their name and skin.
 
 Items on the ground are shared too: a dropped item appears at every home, and whoever picks it up
 first takes it. Two players grabbing the same item at the same moment can both keep it; that rare
@@ -13,7 +14,8 @@ duplicate is the price of no waiting.
 
 **The world itself.** Blocks the world changes on its own at one home are shared too:
 explosions, fire, melting and freezing, falling sand, endermen, trampled farmland and pistons.
-Growth and spreading (crops, grass, vines) are not, since every home grows them itself. The day
+Growth and spreading (crops, grass, vines) run at one home per chunk and are shared from there
+(see "Mobs, crops and machines"). The day
 clock and the weather are the same everywhere: sleeping or `/time` at any home moves the clock
 for all, and each home steers its clock back if it drifts.
 
@@ -160,20 +162,61 @@ chests and that every item gained or lost is in `dupes.log`.
 **Upgrade the game plugin and the sync service together.** The sync service drops fields it does
 not know, so an older one would silently strip new kinds of change.
 
+## Mobs, crops and machines
+
+**Who runs a chunk.** Each chunk is run by the home of the nearest player (within 192 blocks).
+That home runs its mobs, crops and machines; every other home copies the result. Every home works
+this out from the player positions it already has, so there is no vote. Control moves only when
+another player is at least 16 blocks closer, so it doesn't flip back and forth. With nobody near,
+the live home whose id sorts first runs the chunk. A home that goes quiet for 10 seconds (crashed,
+or its link dropped) is left out, and the next nearest home continues from the last state it
+received. `/dirtblock runner <cx> <cz>` shows who runs a chunk.
+
+**Mobs.** Other homes hold frozen copies with the same id (no AI, no damage, no drops) that follow
+the runner: position, look and health several times a second, and the whole mob now and then. A
+mob that walks into a chunk another home runs is handed over whole. A mob that died, or that the
+runner no longer has, is removed at the others. Mobs that spawn at a home that doesn't run their
+chunk are handed to the runner rather than kept. A home that just took over a chunk, or just
+loaded it, waits about three seconds before its mobs move, so it does not act on stale copies.
+`/dirtblock mobs` lists the mobs near anchors and players.
+
+**Combat.** Hits are decided by the target's home: a player's own home, or the home running the
+mob. The attacker sees the hurt flash at once; damage, knockback, drops and death come from the
+deciding home a moment later. A mob hit by a player at another home fights back at that player's
+mannequin, and the damage reaches the player through their home.
+
+**Crops and machines.** Growth, spreading, leaf decay, farmland drying, ice and snow, fire spread,
+pistons, dispensers, hoppers, furnaces, brewing stands and crafters run only at the chunk's
+runner. Other homes cancel them and copy the blocks and container contents that result, so a farm
+or a hopper chain gives the same result everywhere and nothing is moved twice. Bonemeal and other
+things a player does always happen at that player's home.
+
+`.test/e2e/mobs.sh` runs two homes with anchors (fake players) and checks: copies follow the
+runner, a mob spawned at the other home is handed over, control moves to the closer player, a hit
+from the other home kills a mob there, crops grow at one home and match, a hopper chain moves 40
+items once, and killing the home that runs the farm lets the other carry on (and the first, back
+from its save, doesn't bring killed mobs back).
+
 ## Not built yet
 
 - Host votes on long-split clashes (flagged and logged today; the later change stays).
 - Clash numbers are per home, and a clash may be logged more than once at one home when the other
   side changed the block several times.
 - The change log grows forever (no snapshots or trimming yet).
-- Sign text and other block contents that are not items, mobs, redstone wiring and fluids that flow on their own.
+- Sign text and other block contents that are not items. Fluids still flow at every home, and
+  redstone wiring, repeaters, observers and doors compute at every home (pistons and dispensers
+  run only at the chunk's runner).
+- XP orbs exist only at the runner. Item frames, armor stands, boats and minecarts are not shared.
+- A copy mob's full data (name tag, saddle, villager trades) is refreshed now and then and on
+  handover, so it can lag behind; villager trades can differ between homes.
+- Every hopper move is a stored change, so busy item sorters grow the change log quickly.
+- Mobs stand still for about three seconds when control of their chunk moves.
 - Items inside entities (donkeys, minecart chests, item frames) are not shared.
 - A copy taken back from a player who went offline is logged as kept, not removed.
 - `dupes.log` over-reports: a take that found the items already gone is logged as kept even when
   no copy was made.
 - The record of recent takes lives in memory, so a clash that settles after a crash is logged as
   kept rather than taken back.
-- Crops and grass grow separately at each home, so farms can drift apart.
 - Shared items don't merge into stacks on the ground.
-- Remote players are not tab-list entries (they are named in its footer), and they can't be hit.
+- Remote players are not tab-list entries (they are named in its footer).
 - Remote players show only in loaded chunks (near someone at this home).
