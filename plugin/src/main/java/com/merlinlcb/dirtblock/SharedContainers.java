@@ -75,6 +75,10 @@ final class SharedContainers implements Listener {
     private final BlockStamps stamps;
     private final Dupes dupes;
     private final Map<Key, Pending> pending = new LinkedHashMap<>();
+    /** Machine moves held back to go out together, once a second: a hopper chain is not one change per item. */
+    private final Map<Key, Pending> batch = new LinkedHashMap<>();
+    private int batchTask = -1;
+    long batched;
     private final Map<Key, ArrayDeque<Op>> ops = new HashMap<>();
     private boolean flushScheduled;
     long sent, applied, shortfalls, overflows;
@@ -83,6 +87,75 @@ final class SharedContainers implements Listener {
         this.plugin = plugin;
         this.stamps = stamps;
         this.dupes = dupes;
+    }
+
+    // ---- the record of recent takes, kept on disk so a crash does not lose it ---------------
+
+    private Journal journal;
+
+    /** Read back the takes of the last half hour (after a crash, the ones a clash may still need). */
+    void loadTakes(java.nio.file.Path file) {
+        journal = new Journal(file, plugin.getLogger());
+        long cutoff = System.currentTimeMillis() - MEMORY_MS;
+        Map<String, Op> byStamp = new HashMap<>();
+        int bad = 0;
+        for (String[] f : journal.load()) {
+            try {
+                if (f[0].equals("o") && f.length >= 9) {
+                    long at = Long.parseLong(f[7]);
+                    World w = Ids.world(f[1]);
+                    if (at < cutoff || w == null) continue;
+                    List<Kind> net = new ArrayList<>();
+                    for (String k : f[8].split(",")) {
+                        String[] kp = k.split(":");
+                        Kind kind = new Kind(ItemStack.deserializeBytes(Journal.unb64(kp[0])), Integer.parseInt(kp[1]));
+                        kind.settled = Integer.parseInt(kp[2]);
+                        net.add(kind);
+                    }
+                    Op op = new Op(Journal.stamp(f[5]), f[6], net, at);
+                    ops.computeIfAbsent(new Key(w, Integer.parseInt(f[2]), Integer.parseInt(f[3]), Integer.parseInt(f[4])), x -> new ArrayDeque<>()).addFirst(op);
+                    byStamp.put(f[5], op);
+                } else if (f[0].equals("s") && f.length >= 4) {
+                    Op op = byStamp.get(f[1]);
+                    if (op != null) op.net.get(Integer.parseInt(f[2])).settled = Integer.parseInt(f[3]);
+                }
+            } catch (RuntimeException e) {
+                bad++;
+            }
+        }
+        if (bad > 0) plugin.getLogger().warning("Skipped " + bad + " unreadable line(s) in " + file);
+        compactTakes();
+    }
+
+    private static String[] opLine(Key k, Op op) {
+        StringBuilder kinds = new StringBuilder();
+        for (Kind x : op.net) {
+            if (kinds.length() > 0) kinds.append(',');
+            kinds.append(Journal.b64(x.one.serializeAsBytes())).append(':').append(x.n).append(':').append(x.settled);
+        }
+        return new String[]{"o", Ids.dimension(k.world()), Integer.toString(k.x()), Integer.toString(k.y()), Integer.toString(k.z()),
+                Journal.fmt(op.stamp), op.taker, Long.toString(op.at), kinds.toString()};
+    }
+
+    /** A clash dealt with part of a take: note it, so a restart does not deal with it again. */
+    private void settled(Op op, Kind k) {
+        if (journal != null) journal.add("s", Journal.fmt(op.stamp), Integer.toString(op.net.indexOf(k)), Integer.toString(k.settled));
+    }
+
+    /** Rewrite the file as what is in memory now (oldest first). */
+    private void compactTakes() {
+        if (journal == null) return;
+        List<String> lines = new ArrayList<>();
+        for (Map.Entry<Key, ArrayDeque<Op>> e : ops.entrySet()) {
+            Iterator<Op> it = e.getValue().descendingIterator();
+            while (it.hasNext()) lines.add(String.join("\t", opLine(e.getKey(), it.next())));
+        }
+        journal.rewrite(lines);
+    }
+
+    /** Once a second. */
+    void flushTakes() {
+        if (journal != null) journal.flush();
     }
 
     BlockStamps stamps() { return stamps; }
@@ -255,6 +328,11 @@ final class SharedContainers implements Listener {
      */
     void capture(Block b, String taker, ItemStack moved) {
         Key k = Key.of(b);
+        if (batch.containsKey(k)) {
+            // Its "before" is already noted, from the first machine move this second.
+            if (taker.equals("machine")) return;
+            sendBatch(); // someone else changes it: what the machines did goes first
+        }
         if (!pending.containsKey(k)) {
             Inventory inv = inventory(b);
             if (inv == null) return;
@@ -282,7 +360,7 @@ final class SharedContainers implements Listener {
         }
         if (!flushScheduled) {
             flushScheduled = true;
-            Bukkit.getScheduler().runTask(plugin, this::flush);
+            Bukkit.getScheduler().runTask(plugin, this::tickFlush);
         }
     }
 
@@ -292,11 +370,65 @@ final class SharedContainers implements Listener {
      * anything else changes this container, or the other change would be sent back as ours.
      */
     void sendPending(Block b) {
-        if (pending.containsKey(Key.of(b))) flush();
+        Key k = Key.of(b);
+        if (pending.containsKey(k) || batch.containsKey(k)) flush();
     }
 
+    /** Send everything not yet sent, machine moves included (before a save, or when stopping). */
     void flush() {
         flushScheduled = false;
+        moveToBatch();
+        sendBatch();
+    }
+
+    /** The start of the next tick: machine moves wait in the batch, the rest go now. */
+    private void tickFlush() {
+        flushScheduled = false;
+        moveToBatch();
+        if (!pending.isEmpty()) {
+            sendBatch(); // with them, so a transfer between a machine and a player's chest stays whole
+        } else if (!batch.isEmpty() && batchTask < 0) {
+            batchTask = Bukkit.getScheduler().runTaskLater(plugin, this::sendBatch, 20).getTaskId();
+        }
+    }
+
+    /** Machine-only pendings, their "before" settled (the move event is over now), into the batch. */
+    private void moveToBatch() {
+        if (pending.isEmpty()) return;
+        boolean onlyMachines = true;
+        for (Pending p : pending.values()) if (!p.taker().equals("machine")) { onlyMachines = false; break; }
+        if (!onlyMachines) return;
+        for (Map.Entry<Key, Pending> en : pending.entrySet()) {
+            Pending p = settle(en.getValue());
+            if (batch.putIfAbsent(en.getKey(), p) != null) batched++;
+        }
+        pending.clear();
+    }
+
+    private Pending settle(Pending p) {
+        if (p.fixSlot() < 0) return p;
+        Inventory inv = inventory(p.block());
+        if (inv != null && p.fixSlot() < inv.getSize()) {
+            ItemStack cur = inv.getItem(p.fixSlot());
+            if (cur != null && cur.isSimilar(p.before()[p.fixSlot()])) p.before()[p.fixSlot()].setAmount(cur.getAmount() + p.fixAmount());
+        }
+        return new Pending(p.block(), p.before(), p.taker(), -1, 0);
+    }
+
+    private void sendBatch() {
+        if (batchTask >= 0) { Bukkit.getScheduler().cancelTask(batchTask); batchTask = -1; }
+        if (!batch.isEmpty()) {
+            // Older than anything in pending: these go first, pending's "before" counts them in.
+            Map<Key, Pending> all = new LinkedHashMap<>(batch);
+            for (Map.Entry<Key, Pending> en : pending.entrySet()) all.putIfAbsent(en.getKey(), en.getValue());
+            batch.clear();
+            pending.clear();
+            pending.putAll(all);
+        }
+        send();
+    }
+
+    private void send() {
         if (pending.isEmpty()) return;
         List<Pending> list = new ArrayList<>(pending.values());
         pending.clear();
@@ -345,6 +477,7 @@ final class SharedContainers implements Listener {
     private void remember(Key k, Op op) {
         ArrayDeque<Op> q = ops.computeIfAbsent(k, x -> new ArrayDeque<>());
         q.addFirst(op);
+        if (journal != null && !op.net.isEmpty()) journal.add(opLine(k, op));
         long cutoff = System.currentTimeMillis() - MEMORY_MS;
         while (!q.isEmpty() && q.peekLast().at < cutoff) q.removeLast();
     }
@@ -358,6 +491,7 @@ final class SharedContainers implements Listener {
             while (!q.isEmpty() && q.peekLast().at < cutoff) q.removeLast();
             if (q.isEmpty()) it.remove();
         }
+        compactTakes();
     }
 
     // ---- changes from other homes ----------------------------------------------------------
@@ -537,6 +671,7 @@ final class SharedContainers implements Listener {
                 }
                 int share = Math.min(left, -took.n - took.settled);
                 took.settled += share;
+                settled(op, took);
                 left -= share;
                 int back = reclaim(op.taker, m.one, share);
                 String detail = "also taken at " + rs.getHomeId() + " by " + theirTaker + ", earlier";
@@ -544,7 +679,9 @@ final class SharedContainers implements Listener {
                 dupes.log("kept", share - back, name(m.one), where(b), op.taker, detail + "; already used here");
             }
             if (left > 0 && !oursFirst) {
-                dupes.log("kept", left, name(m.one), where(b), theirTaker,
+                // Not counted as a duplicate: nothing here says a copy was made (a hopper or the
+                // world may have moved them first).
+                dupes.log("missing", left, name(m.one), where(b), theirTaker,
                         "taken at " + rs.getHomeId() + " but no longer here, and no record of who took it here");
             }
         }
@@ -582,7 +719,10 @@ final class SharedContainers implements Listener {
                 for (ItemStack o : ours) {
                     int back = putAnywhere(inv, o, o.getAmount());
                     if (back <= 0) continue;
-                    for (Kind k : later.net) if (k.n > 0 && k.one.isSimilar(o)) k.settled += back;
+                    for (Kind k : later.net) if (k.n > 0 && k.one.isSimilar(o)) {
+                        k.settled += back;
+                        settled(later, k);
+                    }
                     give(later.taker, o.asQuantity(back), b);
                     dupes.log("returned", back, name(o), where(b), later.taker,
                             "container full: put here after " + rs.getHomeId() + " filled it");
@@ -604,6 +744,14 @@ final class SharedContainers implements Listener {
         if (taker.startsWith("player:")) {
             UUID id = Ids.parse(taker.substring(7));
             Player p = id == null ? null : Bukkit.getPlayer(id);
+            if (p == null && id != null) {
+                String there = plugin.remote().homeOf(id);
+                if (there != null) {
+                    plugin.getLogger().info("A copy to take back from " + id + " stays with them: they are playing at " + there);
+                    return 0;
+                }
+                return plugin.saves().takeFromSave(id, kind, n); // offline: from their save, which loads when they next join
+            }
             if (p == null) return 0;
             int got = 0;
             ItemStack cursor = p.getItemOnCursor();
@@ -667,6 +815,23 @@ final class SharedContainers implements Listener {
             if (left > 0) break;
         }
         return "Moved " + moved;
+    }
+
+    /** Test helper: an offline player takes up to n items, as their click would have; they land in their save. */
+    String playerTake(Block from, UUID player, int n) {
+        Inventory a = inventory(from);
+        if (a == null) return "That block holds no items";
+        capture(from, "player:" + player);
+        int took = 0;
+        for (int i = 0; i < a.getSize() && took < n; i++) {
+            ItemStack s = a.getItem(i);
+            if (empty(s)) continue;
+            int k = Math.min(n - took, s.getAmount());
+            plugin.saves().giveToSave(player, s.asQuantity(k));
+            a.setItem(i, s.getAmount() == k ? null : s.asQuantity(s.getAmount() - k));
+            took += k;
+        }
+        return "Took " + took;
     }
 
     /**

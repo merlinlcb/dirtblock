@@ -321,6 +321,7 @@ final class LocalWatcher implements Listener {
 
     /** Note a block (and its neighbours) before it changes. before = null reads it now. */
     void touch(Block b, String before) {
+        plugin.containers().sendPending(b); // a container's held-back moves go out before the block changes
         for (BlockFace f : AROUND) {
             Block n = b.getRelative(f);
             String was = (f == BlockFace.SELF && before != null) ? before : n.getBlockData().getAsString();
