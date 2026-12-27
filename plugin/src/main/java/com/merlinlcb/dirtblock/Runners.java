@@ -124,6 +124,15 @@ final class Runners {
         return nearest;
     }
 
+    /** Whether a player (or anchor) of that home is within range of the chunk, as this home knows. */
+    private boolean near(Key k, String home) {
+        double cx = (k.x << 4) + 8, cz = (k.z << 4) + 8;
+        for (Spot s : spots()) {
+            if (s.world == k.world && s.home.equals(home) && Math.hypot(s.x - cx, s.z - cz) <= RANGE) return true;
+        }
+        return false;
+    }
+
     /** Nobody near: the live home whose id sorts first, so a forceloaded farm runs once. */
     private String first() {
         String f = me();
@@ -165,6 +174,14 @@ final class Runners {
     boolean heardFrom(Key k, String home) {
         heard.put(k, now());
         if (!me().equals(runner(k))) return false;
+        // A home with nobody near only runs it until it hears of the player who is: when one of
+        // us has someone near and the other does not, the one with someone near keeps it.
+        boolean mineNear = near(k, me()), theirsNear = near(k, home);
+        if (mineNear && !theirsNear) return true;
+        if (theirsNear && !mineNear) {
+            yields.put(k, new Yield(home, now() + YIELD));
+            return false;
+        }
         if (home.compareTo(me()) < 0) {
             yields.put(k, new Yield(home, now() + YIELD));
             return false;
@@ -176,16 +193,17 @@ final class Runners {
     void tick() {
         long t = now();
         String me = me();
+        List<Key> silent = new ArrayList<>();
         for (Map.Entry<Key, Choice> e : choices.entrySet()) {
             Choice c = e.getValue();
             if (c.home.equals(me) || t - c.at > RECOMPUTE * 3 || t - c.since < SILENT) continue;
             Long h = heard.get(e.getKey());
             if (h == null || t - h > SILENT) {
                 passed.put(e.getKey(), new Pass(c.home, t + YIELD * 3));
-                choices.remove(e.getKey());
-                break; // the map changed; the rest wait for the next second
+                silent.add(e.getKey());
             }
         }
+        silent.forEach(choices::remove); // all at once: a home that went quiet ran them all
         choices.entrySet().removeIf(e -> t - e.getValue().at > RECOMPUTE * 10);
         mine.keySet().retainAll(choices.keySet());
         passed.values().removeIf(p -> p.until < t);
@@ -205,10 +223,14 @@ final class Runners {
         return since == null ? 0 : now() - since;
     }
 
-    void homeGone(String home) {
+    /** A home is gone for sure (its link closed or its game stopped): the chunks it ran, as we knew them. */
+    java.util.Set<Key> homeGone(String home) {
+        java.util.Set<Key> ran = new java.util.HashSet<>();
+        choices.forEach((k, c) -> { if (c.home.equals(home)) ran.add(k); });
         choices.values().removeIf(c -> c.home.equals(home));
         yields.values().removeIf(y -> y.home.equals(home));
         live.remove(home);
+        return ran;
     }
 
     // ---- test anchors -------------------------------------------------------------------
@@ -226,6 +248,9 @@ final class Runners {
         anchors.put(name, new Anchor(id, name, at));
         choices.clear();
         sendAnchors(true);
+        // The sync service fills in the home from the anchor's registration, which may land after
+        // this first presence: say it again once that has gone out.
+        Bukkit.getScheduler().runTaskLater(plugin, () -> sendAnchors(true), 60L);
         return "Anchor " + name + " at " + at.getBlockX() + " " + at.getBlockY() + " " + at.getBlockZ();
     }
 
