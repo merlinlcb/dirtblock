@@ -208,6 +208,11 @@ chest at two homes both get their way.
 `returned`, `dropped`, `lost`), count, item, where, who, and what happened. `/dirtblock dupes`
 shows the latest.
 
+**Signs.** A sign's words, colour, glow and wax, on both sides, are shared the tick after a player
+writes on it or uses dye, glow ink, an ink sac or honeycomb on it. The whole sign is sent each
+time; the newest stamp wins (each sign keeps the stamp of its text, so this holds across restarts),
+and words that arrive after the sign was broken are dropped. `/dirtblock status` counts them.
+
 **Players.** A player's home controls their position, health and inventory. Every home keeps the
 newest save of every player (inventory, ender chest, health, food, XP, effects, position), so a
 player can join any home if theirs is down and carry on with what they had. A player can be
@@ -382,7 +387,8 @@ Players registered to the area's home are let through as usual, even while their
 - The change log grows forever (no snapshots or trimming yet).
 - A rollback puts back blocks only (not chest contents, sign text or mobs), and skips chunks
   saved in the rare over-size `.mcc` files.
-- Sign text and other block contents that are not items. Fluids still flow at every home, and
+- Block contents other than items and sign text, such as banner patterns, skull owners and
+  spawner settings. Fluids still flow at every home, and
   redstone wiring, repeaters, observers and doors compute at every home (pistons and dispensers
   run only at the chunk's runner).
 - XP orbs exist only at the runner. Item frames, armor stands, boats and minecarts are not shared.

@@ -27,6 +27,7 @@ message Change {
     Invite invite = 15;
     Claim claim = 16;
     ClashProposal clash = 17; // Hosts vote to put back the earlier side of a long-split clash
+    SignText sign = 18;       // A sign's words, colour, glow and wax
   }
 }
 // The day clock: from set_at_ms on, the time is full_time plus one tick per 50 ms of wall time.
@@ -42,6 +43,16 @@ message BlockChange {
   string old_state = 5; string new_state = 6; bytes block_entity = 7;
   repeated bytes drops = 8;   // Drop ids of what breaking it dropped: if two homes broke it, one set goes
   bool placed = 9;            // The player placed this block (not a neighbour changing shape)
+}
+// The whole of a sign after a player wrote on it, dyed it, made it glow or waxed it. The newest
+// stamp wins; a sign that is gone by the time it arrives is left alone.
+message SignText {
+  string dimension = 1; sint32 x = 2; sint32 y = 3; sint32 z = 4;
+  repeated string front = 5;  // Four lines each, as JSON text components
+  repeated string back = 6;
+  string front_color = 7; string back_color = 8;   // Dye colour names
+  bool front_glow = 9; bool back_glow = 10;
+  bool waxed = 11;
 }
 message ItemMove {
   bytes item_id = 1; string from = 2; string to = 3; bytes item = 4;

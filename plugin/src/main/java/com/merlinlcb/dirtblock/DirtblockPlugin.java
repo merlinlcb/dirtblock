@@ -38,6 +38,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private PluginVotes votes;
     private Backups backups;
     private Rollback rollback;
+    private SharedSigns signs;
     private Maintenance maintenance;
     private Protect protect;
     private SharedContainers containers;
@@ -113,6 +114,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         protect = new Protect(this);
         getServer().getPluginManager().registerEvents(protect, this);
         getServer().getPluginManager().registerEvents(remote, this);
+        signs = new SharedSigns(this);
+        getServer().getPluginManager().registerEvents(signs, this);
         getServer().getPluginManager().registerEvents(world, this);
         getServer().getPluginManager().registerEvents(stamps, this);
         getServer().getPluginManager().registerEvents(clashes, this);
@@ -253,6 +256,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             switch (c.getBodyCase()) {
                 case BLOCK -> clashes.apply(c);
                 case CONTAINER -> containers.replay(c);
+                case SIGN -> signs.apply(c);
                 case PLAYER -> saves.receive(c);
                 default -> {}
             }
@@ -265,6 +269,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             case BLOCK -> clashes.apply(c);
             case ITEM -> items.receive(c);
             case CONTAINER -> containers.apply(c);
+            case SIGN -> signs.apply(c);
             case PLAYER -> saves.receive(c);
             case CLOCK -> world.receive(c.getClock());
             case WEATHER -> world.receive(c.getWeather());
@@ -298,6 +303,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 protect.status().forEach(sender::sendMessage);
                 sender.sendMessage(checker.nightlyStatus());
                 sender.sendMessage(backups.status());
+                sender.sendMessage(signs.status());
             }
             case "backup" -> sender.sendMessage(backups.start());
             case "rollback" -> {
@@ -370,6 +376,45 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 World w = sender instanceof Player p ? p.getWorld() : Bukkit.getWorlds().getFirst();
                 Block b = w.getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
                 sender.sendMessage("Block " + b.getX() + " " + b.getY() + " " + b.getZ() + " is " + b.getBlockData().getAsString());
+            }
+            // Test helpers: change a sign as a player would (then share it), and read one.
+            // signtext x y z front|back <line 0-3> <words...> | color front|back <dye> | glow front|back on|off | wax on|off
+            case "signtext" -> {
+                if (args.length < 6) return false;
+                World w = sender instanceof Player p ? p.getWorld() : Bukkit.getWorlds().getFirst();
+                Block b = w.getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
+                if (!(b.getState() instanceof org.bukkit.block.Sign sg)) { sender.sendMessage("No sign at " + b.getX() + " " + b.getY() + " " + b.getZ()); return true; }
+                String what = args[4];
+                org.bukkit.block.sign.Side side = args[5].equalsIgnoreCase("back") ? org.bukkit.block.sign.Side.BACK : org.bukkit.block.sign.Side.FRONT;
+                switch (what) {
+                    case "front", "back" -> {
+                        side = what.equals("back") ? org.bukkit.block.sign.Side.BACK : org.bukkit.block.sign.Side.FRONT;
+                        sg.getSide(side).line(Integer.parseInt(args[5]), Component.text(String.join(" ", java.util.Arrays.copyOfRange(args, 6, args.length))));
+                    }
+                    case "color" -> sg.getSide(side).setColor(org.bukkit.DyeColor.valueOf(args[6].toUpperCase()));
+                    case "glow" -> sg.getSide(side).setGlowingText(args[6].equals("on"));
+                    case "wax" -> sg.setWaxed(args[5].equals("on"));
+                    default -> { return false; }
+                }
+                sg.update(true, false);
+                signs.send(b, null);
+                sender.sendMessage("Sign " + b.getX() + " " + b.getY() + " " + b.getZ() + " changed");
+            }
+            case "getsign" -> {
+                if (args.length < 4) return false;
+                World w = sender instanceof Player p ? p.getWorld() : Bukkit.getWorlds().getFirst();
+                Block b = w.getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
+                if (!(b.getState() instanceof org.bukkit.block.Sign sg)) { sender.sendMessage("Sign none at " + b.getX() + " " + b.getY() + " " + b.getZ()); return true; }
+                var plain = net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText();
+                StringBuilder out = new StringBuilder("Sign");
+                for (org.bukkit.block.sign.Side sd : org.bukkit.block.sign.Side.values()) {
+                    var ss = sg.getSide(sd);
+                    out.append(' ').append(sd.name().toLowerCase()).append("=[");
+                    for (int i = 0; i < 4; i++) out.append(i == 0 ? "" : "|").append(plain.serialize(ss.line(i)));
+                    out.append("] ").append(sd.name().toLowerCase()).append("_color=").append(ss.getColor()).append(' ')
+                            .append(sd.name().toLowerCase()).append("_glow=").append(ss.isGlowingText());
+                }
+                sender.sendMessage(out.append(" waxed=").append(sg.isWaxed()).toString());
             }
             case "clashes" -> {
                 List<String> lines = clashes.recent(args.length > 1 ? Integer.parseInt(args[1]) : 10);
