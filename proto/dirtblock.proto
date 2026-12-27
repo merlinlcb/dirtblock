@@ -18,7 +18,17 @@ message Change {
     PlayerSave player = 6;
     ChatMessage chat = 7;
     PlayerHome registration = 8;
+    WorldClock clock = 9;
+    Weather weather = 10;
   }
+}
+// The day clock: from set_at_ms on, the time is full_time plus one tick per 50 ms of wall time.
+// Sent when it jumps (sleeping, /time) or when a home first joins; the newest set_at_ms wins.
+message WorldClock { string dimension = 1; int64 full_time = 2; int64 set_at_ms = 3; }
+// Weather and how long it lasts; the newest set_at_ms wins.
+message Weather {
+  string dimension = 1; bool storm = 2; bool thunder = 3;
+  int32 weather_ticks = 4; int32 thunder_ticks = 5; int32 clear_ticks = 6; int64 set_at_ms = 7;
 }
 message BlockChange {
   string dimension = 1; sint32 x = 2; sint32 y = 3; sint32 z = 4;

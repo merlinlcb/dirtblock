@@ -23,7 +23,17 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockMultiPlaceEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
+import org.bukkit.event.block.BlockBurnEvent;
+import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockFadeEvent;
+import org.bukkit.event.block.BlockFormEvent;
+import org.bukkit.event.block.BlockIgniteEvent;
+import org.bukkit.event.block.BlockPistonExtendEvent;
+import org.bukkit.event.block.BlockPistonRetractEvent;
+import org.bukkit.event.block.LeavesDecayEvent;
+import org.bukkit.event.entity.EntityChangeBlockEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityExplodeEvent;
 import org.bukkit.event.player.PlayerAnimationEvent;
 import org.bukkit.event.player.PlayerAnimationType;
 import org.bukkit.event.player.PlayerBucketEmptyEvent;
@@ -191,6 +201,63 @@ final class LocalWatcher implements Listener {
         touch(e.getBlock(), null);
     }
 
+    // The world changing blocks by itself at this home: explosions, fire, melting and freezing,
+    // falling sand, endermen, trampled farmland, pistons. Growth and spreading (crops, grass) are
+    // left out: they happen at every home on their own, and sharing them would double them.
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityExplode(EntityExplodeEvent e) {
+        for (Block b : e.blockList()) touch(b, null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlockExplode(BlockExplodeEvent e) {
+        for (Block b : e.blockList()) touch(b, null);
+        touch(e.getBlock(), null); // the bed or anchor that went off
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBurn(BlockBurnEvent e) { touch(e.getBlock(), null); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onIgnite(BlockIgniteEvent e) { touch(e.getBlock(), null); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onFade(BlockFadeEvent e) { touch(e.getBlock(), null); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onForm(BlockFormEvent e) { touch(e.getBlock(), null); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onDecay(LeavesDecayEvent e) { touch(e.getBlock(), null); }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityChangeBlock(EntityChangeBlockEvent e) {
+        if (e.getEntity().getScoreboardTags().contains(RemotePlayers.TAG)) return;
+        touch(e.getBlock(), null);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPistonExtend(BlockPistonExtendEvent e) {
+        touchPiston(e.getBlock(), e.getBlocks(), e.getDirection());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPistonRetract(BlockPistonRetractEvent e) {
+        touchPiston(e.getBlock(), e.getBlocks(), e.getDirection());
+    }
+
+    private void touchPiston(Block piston, List<Block> moved, BlockFace dir) {
+        touch(piston, null);
+        touch(piston.getRelative(dir), null);
+        touch(piston.getRelative(dir, 2), null);
+        for (Block b : moved) {
+            touch(b, null);
+            touch(b.getRelative(dir), null);
+            touch(b.getRelative(dir.getOppositeFace()), null);
+        }
+    }
+
     /** Note a block (and its neighbours) before it changes. before = null reads it now. */
     void touch(Block b, String before) {
         for (BlockFace f : AROUND) {
@@ -208,10 +275,17 @@ final class LocalWatcher implements Listener {
         checkScheduled = false;
         List<Map.Entry<Block, String>> list = new ArrayList<>(touched.entrySet());
         touched.clear();
+        boolean moving = false;
         for (Map.Entry<Block, String> e : list) {
             Block b = e.getKey();
             String now = b.getBlockData().getAsString();
             if (now.equals(e.getValue())) continue;
+            if (b.getType() == org.bukkit.Material.MOVING_PISTON) {
+                // Mid-push: look again next tick, when the block has landed.
+                touched.putIfAbsent(b, e.getValue());
+                moving = true;
+                continue;
+            }
             BlockChange bc = BlockChange.newBuilder()
                     .setDimension(Ids.dimension(b.getWorld()))
                     .setX(b.getX()).setY(b.getY()).setZ(b.getZ())
@@ -219,6 +293,10 @@ final class LocalWatcher implements Listener {
                     .build();
             if (plugin.debug) plugin.getLogger().info("sending " + bc.getX() + " " + bc.getY() + " " + bc.getZ() + " " + now);
             plugin.link().send(Envelope.newBuilder().setChange(Change.newBuilder().setBlock(bc)).build(), false);
+        }
+        if (moving && !checkScheduled) {
+            checkScheduled = true;
+            Bukkit.getScheduler().runTask(plugin, this::sendTouched);
         }
     }
 }

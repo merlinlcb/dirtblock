@@ -28,6 +28,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private LocalWatcher watcher;
     private SharedItems items;
     private Applied applied;
+    private SharedWorld world;
     private volatile boolean reconnected;
     private boolean wasConnected;
     boolean debug;
@@ -57,6 +58,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 () -> reconnected = true, getDataFolder().toPath().resolve("unsent.bin"));
         items = new SharedItems(this);
         items.loadGone(getDataFolder().toPath().resolve("items-gone.txt"));
+        world = new SharedWorld(this, getDataFolder().toPath().resolve("clock.properties"));
+        getServer().getPluginManager().registerEvents(world, this);
         getServer().getPluginManager().registerEvents(watcher, this);
         getServer().getPluginManager().registerEvents(items, this);
         getServer().getPluginManager().registerEvents(this, this);
@@ -86,15 +89,20 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private void saveState() {
         if (applied != null) applied.save();
         if (items != null) items.saveGone();
+        if (world != null) world.save();
     }
 
     private void tick() {
         boolean connected = link.connected();
-        if (wasConnected && !connected) remote.clear();
+        if (wasConnected && !connected) {
+            remote.clear();
+            world.linkDown();
+        }
         wasConnected = connected;
         if (reconnected) {
             reconnected = false;
             watcher.resendAll();
+            world.linkUp();
         }
         Envelope env;
         int n = 0;
@@ -106,6 +114,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             }
         }
         watcher.tick(Bukkit.getCurrentTick());
+        if (Bukkit.getCurrentTick() % 20 == 0) world.tick();
     }
 
     private void receive(Envelope env) {
@@ -126,6 +135,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         switch (c.getBodyCase()) {
             case BLOCK -> applyBlock(c.getBlock());
             case ITEM -> items.receive(c.getItem());
+            case CLOCK -> world.receive(c.getClock());
+            case WEATHER -> world.receive(c.getWeather());
             case CHAT -> {
                 if (System.currentTimeMillis() - c.getStamp().getTimeMs() > OLD_CHAT_MS) return;
                 String name = c.getChat().getPlayerName();

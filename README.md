@@ -10,6 +10,12 @@ Items on the ground are shared too: a dropped item appears at every home, and wh
 first takes it. Two players grabbing the same item at the same moment can both keep it; that rare
 duplicate is the price of no waiting.
 
+**The world itself.** Blocks the world changes on its own at one home are shared too:
+explosions, fire, melting and freezing, falling sand, endermen, trampled farmland and pistons.
+Growth and spreading (crops, grass, vines) are not, since every home grows them itself. The day
+clock and the weather are the same everywhere: sleeping or `/time` at any home moves the clock
+for all, and each home steers its clock back if it drifts.
+
 **Catching up.** Each sync service keeps every change in a log (`changes.log` in its
 `data_dir`). A home that was away, whether its server, its sync service or its whole link was
 down, is sent what it missed when it comes back. The game server records which changes it already
@@ -61,7 +67,8 @@ cd plugin && ./gradlew build              # plugin/build/libs/dirtblock-0.1.0.ja
 - Clash rules: after a split, the later change should win and long splits (1 week or more) go
   to a host vote. Today the last change to arrive wins.
 - The change log grows forever (no snapshots or trimming yet).
-- Block contents (signs, chests), items in containers, mobs, redstone and fluids that flow on their own.
+- Block contents (signs, chests), items in containers, mobs, redstone wiring and fluids that flow on their own.
+- Crops and grass grow separately at each home, so farms can drift apart.
 - Shared items don't merge into stacks on the ground.
 - Remote players are not in the tab list, and they can't be hit.
 - Remote players show only in loaded chunks (near someone at this home).
