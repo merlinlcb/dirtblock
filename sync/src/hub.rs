@@ -81,6 +81,8 @@ struct State {
     game_version: String,
     /// The game told us its ops this run (see send_ops).
     ops_seeded: bool,
+    /// The game told us its whitelist this run (see send_whitelist).
+    wl_seeded: bool,
     /// The newest signed release of Dirtblock itself (crate::update).
     release: Option<pb::Release>,
     up: UpState,
@@ -206,6 +208,8 @@ impl Hub {
                         Some(change::Body::Vote(v)) => drop(registry.add_vote(&s, v)),
                         Some(change::Body::OpSeed(x)) => drop(registry.add_op_seed(&s, x)),
                         Some(change::Body::Op(p)) => drop(registry.add_op(&s, p)),
+                        Some(change::Body::WlSeed(x)) => drop(registry.add_wl_seed(&s, x)),
+                        Some(change::Body::Wl(c)) => drop(registry.add_wl(&s, c)),
                         Some(change::Body::Hosts(l)) => drop(registry.add_host_list(&s, l)),
                         Some(change::Body::Invite(i)) => drop(registry.add_invite(&s, i)),
                         Some(change::Body::Registration(r)) if land::valid_home(&r) => drop(land.add_home(&s, r)),
@@ -251,6 +255,7 @@ impl Hub {
                 snap_asked: None,
                 game_version: String::new(),
                 ops_seeded: false,
+                wl_seeded: false,
                 release,
                 up: UpState::load(&data_dir),
                 countdown: None,
@@ -549,6 +554,20 @@ impl Hub {
                             return;
                         }
                         st.registry.add_op(stamp, p.clone())
+                    }
+                    Some(change::Body::WlSeed(x)) => {
+                        if !crate::ops::valid_wl_seed(x) {
+                            tracing::warn!(home = %peer_home, "dropped a whitelist seed with a bad signature");
+                            return;
+                        }
+                        st.registry.add_wl_seed(stamp, x.clone())
+                    }
+                    Some(change::Body::Wl(c)) => {
+                        if !crate::ops::valid_wl(c) {
+                            tracing::warn!(home = %peer_home, "dropped a whitelist change with a bad signature");
+                            return;
+                        }
+                        st.registry.add_wl(stamp, c.clone())
                     }
                     Some(change::Body::Hosts(l)) => {
                         if !hosts::valid_list(l) {
@@ -956,6 +975,16 @@ impl Hub {
         Self::send_game(st, &env);
     }
 
+    /// Hand the game the shared whitelist, once this home has seeded its own.
+    fn send_whitelist(st: &mut State) {
+        if st.game.is_none() || !st.wl_seeded {
+            return;
+        }
+        let whitelist = st.registry.ops.whitelist.values().cloned().collect();
+        let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { whitelist, whitelist_answer: true, ..Default::default() })) };
+        Self::send_game(st, &env);
+    }
+
     /// Save, stamp and pass along a change made by this sync service itself.
     fn local_change(&self, st: &mut State, body: change::Body, player: Vec<u8>) -> pb::Stamp {
         let stamp = st.hlc.now();
@@ -992,6 +1021,7 @@ impl Hub {
                 }
                 Event::ClashApproved(id) => Self::send_restores(st, &[id]),
                 Event::Op(crate::ops::Event::Changed) => Self::send_ops(st),
+                Event::Op(crate::ops::Event::WhitelistChanged) => Self::send_whitelist(st),
                 Event::HostProposed(id) => {
                     let e = &st.registry.book.proposals[&id];
                     let Ok(ih) = <hosts::Hash>::try_from(e.list.invite_sha256.as_slice()) else { continue };
@@ -1138,7 +1168,7 @@ impl Hub {
                     format!("Approved {}: {} is no longer an op at any home.", plugins::short(id), p.name())
                 }]
             }
-            Event::Op(crate::ops::Event::Changed) => vec![],
+            Event::Op(crate::ops::Event::Changed) | Event::Op(crate::ops::Event::WhitelistChanged) => vec![],
             Event::HostsChanged(_) => {
                 let cur = st.registry.book.current();
                 vec![format!("Host list version {} approved ({}). Hosts: {}.", cur.version, cur.reason, Self::host_names(cur))]
@@ -1291,6 +1321,19 @@ impl Hub {
                 Self::send_ops(st);
                 return;
             }
+            "wlseed" => {
+                if !st.registry.ops.wl_seeded.contains(&self.home_id) {
+                    let mut seed = pb::WhitelistSeed { home_id: self.home_id.clone(), players: r.ops.clone(), ..Default::default() };
+                    crate::ops::sign_wl_seed(&self.key, &mut seed);
+                    let stamp = self.local_change(st, change::Body::WlSeed(seed.clone()), vec![]);
+                    drop(st.registry.add_wl_seed(&stamp, seed));
+                    tracing::info!(players = r.ops.len(), "this home's whitelist joins the shared whitelist");
+                }
+                st.wl_seeded = true;
+                Self::send_whitelist(st);
+                return;
+            }
+            "whitelist" => self.change_whitelist(st, &r),
             "op" => self.propose_op(st, &r),
             "propose" => self.propose(st, &r),
             "vote" => self.vote(st, &r),
@@ -1483,6 +1526,34 @@ impl Hub {
     }
 
     /// An op (or the console) asks to make a player an op at every home, or no longer one.
+    /// /whitelist add|remove by an op or the console: on the shared whitelist at once.
+    fn change_whitelist(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
+        if !r.player_uuid.is_empty() && !st.registry.ops.is_op(&r.player_uuid) {
+            return vec!["Only ops on the shared op list can change the shared whitelist.".into()];
+        }
+        let mut done = Vec::new();
+        let mut ev = Vec::new();
+        for (on, list) in [(true, &r.ops), (false, &r.removed)] {
+            for e in list.iter().filter(|e| e.player_uuid.len() == 16) {
+                let mut c = pb::WhitelistChange {
+                    player: Some(pb::OpEntry { home_id: String::new(), ..e.clone() }), on, home_id: self.home_id.clone(),
+                    by_uuid: r.player_uuid.clone(), by_name: r.player_name.clone(),
+                    nonce: st.next_seq.to_be_bytes().to_vec(), ..Default::default()
+                };
+                crate::ops::sign_wl(&self.key, &mut c);
+                let stamp = self.local_change(st, change::Body::Wl(c.clone()), r.player_uuid.clone());
+                ev.extend(st.registry.add_wl(&stamp, c));
+                done.push(format!("{} {}", if on { "added" } else { "removed" }, e.player_name));
+            }
+        }
+        tracing::info!(by = %r.player_name, changes = %done.join(", "), "shared whitelist changed");
+        self.on_events(st, ev);
+        if done.is_empty() {
+            return vec![];
+        }
+        vec![format!("Shared whitelist, at every home: {}.", done.join(", "))]
+    }
+
     fn propose_op(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
         let Some(target) = r.ops.first() else { return vec!["Name a player.".into()] };
         if target.player_uuid.len() != 16 {
@@ -1949,6 +2020,8 @@ impl Hub {
                     Some(change::Body::Vote(v)) => drop(reg.add_vote(&s, v)),
                     Some(change::Body::OpSeed(x)) => drop(reg.add_op_seed(&s, x)),
                     Some(change::Body::Op(p)) => drop(reg.add_op(&s, p)),
+                    Some(change::Body::WlSeed(x)) => drop(reg.add_wl_seed(&s, x)),
+                    Some(change::Body::Wl(c)) => drop(reg.add_wl(&s, c)),
                     Some(change::Body::Hosts(l)) => drop(reg.add_host_list(&s, l)),
                     Some(change::Body::Invite(i)) => drop(reg.add_invite(&s, i)),
                     _ => {}
@@ -2361,6 +2434,8 @@ impl Hub {
                 Some(change::Body::Vote(v)) if st.registry.valid_vote(v) => drop(st.registry.add_vote(&s, v.clone())),
                 Some(change::Body::OpSeed(x)) if crate::ops::valid_seed(x) => drop(st.registry.add_op_seed(&s, x.clone())),
                 Some(change::Body::Op(p)) if crate::ops::valid_proposal(p) => drop(st.registry.add_op(&s, p.clone())),
+                Some(change::Body::WlSeed(x)) if crate::ops::valid_wl_seed(x) => drop(st.registry.add_wl_seed(&s, x.clone())),
+                Some(change::Body::Wl(c)) if crate::ops::valid_wl(c) => drop(st.registry.add_wl(&s, c.clone())),
                 Some(change::Body::Hosts(l)) if hosts::valid_list(l) => drop(st.registry.add_host_list(&s, l.clone())),
                 Some(change::Body::Invite(i)) if hosts::valid_invite(i) => drop(st.registry.add_invite(&s, i.clone())),
                 Some(change::Body::Registration(r)) if land::valid_home(r) => drop(st.land.add_home(&s, r.clone())),

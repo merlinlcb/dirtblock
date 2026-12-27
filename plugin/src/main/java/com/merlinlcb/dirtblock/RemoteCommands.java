@@ -29,8 +29,8 @@ import java.util.UUID;
  * (/gamemode creative Saia, /kill Saia, /op Saia) is not run here: it goes to that player's home,
  * which runs it and sends back what it printed. /dirtblock run <home> <command> sends any command.
  * The other home runs it only if the sender is an op there too, so being op at one home gives no
- * power at another. /tp <player at another home> just moves you to where they stand. /whitelist,
- * /ban and the like run here too. /op and /deop are votes among all ops instead (PluginVotes).
+ * power at another. /tp <player at another home> just moves you to where they stand. /ban and
+ * the like run here too. The whitelist is shared: /whitelist add|remove here reaches every home. /op and /deop are votes among all ops instead (PluginVotes).
  */
 final class RemoteCommands implements Listener {
     /** Commands this home always handles itself. */
@@ -64,6 +64,7 @@ final class RemoteCommands implements Listener {
         String label = w[0].toLowerCase(Locale.ROOT);
         if (label.contains(":")) label = label.substring(label.indexOf(':') + 1);
         if (plugin.votes().opCommand(sender, label, w)) return true; // ops are shared: a vote
+        if (label.equals("whitelist") && plugin.votes().whitelistCommand(sender, w)) return false; // shared: run here, then sent everywhere
         if (w.length < 2) return false;
         if (LOCAL.contains(label)) return false;
         RemotePlayers remote = plugin.remote();

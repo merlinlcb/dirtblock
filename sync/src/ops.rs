@@ -11,7 +11,7 @@
 
 use crate::hlc;
 use crate::hosts::{check, HostBook};
-use crate::pb::{OpEntry, OpProposal, OpSeed, Stamp, Vote};
+use crate::pb::{OpEntry, OpProposal, OpSeed, Stamp, Vote, WhitelistChange, WhitelistSeed};
 use iroh::SecretKey;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -49,6 +49,42 @@ pub fn sign_seed(key: &SecretKey, s: &mut OpSeed) {
     s.host_key = key.public().as_bytes().to_vec();
     s.signature.clear();
     s.signature = key.sign(&seed_msg(s)).to_bytes().to_vec();
+}
+
+fn wl_seed_msg(s: &WhitelistSeed) -> Vec<u8> {
+    let mut q = s.clone();
+    q.signature.clear();
+    let mut m = b"dirtblock-wlseed/1".to_vec();
+    m.extend_from_slice(&Sha256::digest(q.encode_to_vec()));
+    m
+}
+
+fn wl_msg(c: &WhitelistChange) -> Vec<u8> {
+    let mut q = c.clone();
+    q.signature.clear();
+    let mut m = b"dirtblock-wl/1".to_vec();
+    m.extend_from_slice(&Sha256::digest(q.encode_to_vec()));
+    m
+}
+
+pub fn sign_wl_seed(key: &SecretKey, s: &mut WhitelistSeed) {
+    s.host_key = key.public().as_bytes().to_vec();
+    s.signature.clear();
+    s.signature = key.sign(&wl_seed_msg(s)).to_bytes().to_vec();
+}
+
+pub fn sign_wl(key: &SecretKey, c: &mut WhitelistChange) {
+    c.host_key = key.public().as_bytes().to_vec();
+    c.signature.clear();
+    c.signature = key.sign(&wl_msg(c)).to_bytes().to_vec();
+}
+
+pub fn valid_wl_seed(s: &WhitelistSeed) -> bool {
+    !s.home_id.is_empty() && check(&s.host_key, &s.signature, &wl_seed_msg(s))
+}
+
+pub fn valid_wl(c: &WhitelistChange) -> bool {
+    c.player.as_ref().is_some_and(|e| e.player_uuid.len() == 16) && !c.home_id.is_empty() && check(&c.host_key, &c.signature, &wl_msg(c))
 }
 
 pub fn valid_proposal(p: &OpProposal) -> bool {
@@ -107,6 +143,8 @@ pub enum Event {
     Approved(Hash),
     /// The list itself changed.
     Changed,
+    /// The whitelist changed.
+    WhitelistChanged,
 }
 
 #[derive(Default)]
@@ -118,12 +156,20 @@ pub struct Ops {
     pub list: BTreeMap<Vec<u8>, OpEntry>,
     /// Homes whose seed counts.
     pub seeded: HashSet<String>,
+    wl_seeds: Vec<(Stamp, WhitelistSeed)>,
+    wl_changes: Vec<(Stamp, WhitelistChange)>,
+    /// The shared whitelist now, by player uuid.
+    pub whitelist: BTreeMap<Vec<u8>, OpEntry>,
+    /// Homes whose whitelist seed counts.
+    pub wl_seeded: HashSet<String>,
 }
 
 enum Item<'a> {
     Seed(&'a OpSeed),
     Prop(&'a Hash),
     Vote(&'a Vote),
+    WlSeed(&'a WhitelistSeed),
+    Wl(&'a WhitelistChange),
 }
 
 impl Ops {
@@ -158,6 +204,22 @@ impl Ops {
         out
     }
 
+    pub fn add_wl_seed(&mut self, book: &HostBook, s: &Stamp, seed: WhitelistSeed) -> Vec<Event> {
+        if !valid_wl_seed(&seed) || self.wl_seeds.iter().any(|(t, _)| t == s) {
+            return vec![];
+        }
+        self.wl_seeds.push((s.clone(), seed));
+        self.recompute(book)
+    }
+
+    pub fn add_wl(&mut self, book: &HostBook, s: &Stamp, c: WhitelistChange) -> Vec<Event> {
+        if !valid_wl(&c) || self.wl_changes.iter().any(|(t, _)| t == s) {
+            return vec![];
+        }
+        self.wl_changes.push((s.clone(), c));
+        self.recompute(book)
+    }
+
     /// A vote naming one of our proposals. False if it names none (the caller keeps it waiting).
     pub fn add_vote(&mut self, book: &HostBook, s: &Stamp, v: Vote) -> Option<Vec<Event>> {
         let id = <Hash>::try_from(v.subject_sha256.as_slice()).ok()?;
@@ -185,6 +247,12 @@ impl Ops {
         for (s, v) in &self.votes {
             items.push((s, Item::Vote(v)));
         }
+        for (s, x) in &self.wl_seeds {
+            items.push((s, Item::WlSeed(x)));
+        }
+        for (s, c) in &self.wl_changes {
+            items.push((s, Item::Wl(c)));
+        }
         items.sort_by(|a, b| hlc::cmp(a.0, b.0));
 
         let mut list: BTreeMap<Vec<u8>, OpEntry> = BTreeMap::new();
@@ -192,6 +260,8 @@ impl Ops {
         let mut status: HashMap<Hash, Status> = HashMap::new();
         let mut latest: HashMap<Hash, BTreeMap<Vec<u8>, bool>> = HashMap::new();
         let mut open: Vec<Hash> = Vec::new();
+        let mut wl: BTreeMap<Vec<u8>, OpEntry> = BTreeMap::new();
+        let mut wl_seeded: HashSet<String> = HashSet::new();
 
         // Approve what has enough yes votes, in stamp order of the proposals, until nothing moves:
         // an approval changes who may vote on the others.
@@ -277,6 +347,33 @@ impl Ops {
                     }
                     latest.entry(h).or_default().insert(v.player_uuid.clone(), v.approve);
                 }
+                Item::WlSeed(seed) => {
+                    if wl_seeded.contains(&seed.home_id) || !key_of(book, &seed.home_id, &seed.host_key) {
+                        continue;
+                    }
+                    wl_seeded.insert(seed.home_id.clone());
+                    for e in &seed.players {
+                        if e.player_uuid.len() == 16 && !wl.contains_key(&e.player_uuid) {
+                            wl.insert(e.player_uuid.clone(), e.clone());
+                        }
+                    }
+                }
+                Item::Wl(c) => {
+                    // By a shared op of the moment (at any home) or that home's console, signed by
+                    // that home while it is a host.
+                    let ok = (c.by_uuid.is_empty() || list.contains_key(&c.by_uuid))
+                        && key_of(book, &c.home_id, &c.host_key)
+                        && book.hosts_at(s).contains(&c.host_key);
+                    if !ok {
+                        continue;
+                    }
+                    let e = c.player.as_ref().unwrap();
+                    if c.on {
+                        wl.insert(e.player_uuid.clone(), e.clone());
+                    } else {
+                        wl.remove(&e.player_uuid);
+                    }
+                }
             }
             settle(&self.props, &mut list, &mut open, &mut status, &latest);
         }
@@ -299,6 +396,11 @@ impl Ops {
         }
         self.list = list;
         self.seeded = seeded;
+        if wl != self.whitelist {
+            out.push(Event::WhitelistChanged);
+        }
+        self.whitelist = wl;
+        self.wl_seeded = wl_seeded;
         out
     }
 
@@ -376,6 +478,59 @@ mod tests {
             let stamp = st(self.t, &format!("h{home}"));
             self.ops.add_vote(&self.book, &stamp, v).unwrap()
         }
+    }
+
+    impl W {
+        fn wl_seed(&mut self, home: usize, players: Vec<OpEntry>) {
+            let mut s = WhitelistSeed { home_id: format!("h{home}"), players, ..Default::default() };
+            sign_wl_seed(&self.keys[home], &mut s);
+            self.t += 1;
+            let stamp = st(self.t, &format!("h{home}"));
+            self.ops.add_wl_seed(&self.book, &stamp, s);
+        }
+        fn wl(&mut self, home: usize, target: u8, on: bool, by: Option<u8>) -> Vec<Event> {
+            let mut c = WhitelistChange {
+                player: Some(entry(target, "")), on, home_id: format!("h{home}"),
+                by_uuid: by.map(uuid).unwrap_or_default(), nonce: vec![self.t as u8], ..Default::default()
+            };
+            sign_wl(&self.keys[home], &mut c);
+            self.t += 1;
+            let stamp = st(self.t, &format!("h{home}"));
+            self.ops.add_wl(&self.book, &stamp, c)
+        }
+        fn wl_has(&self, n: u8) -> bool {
+            self.ops.whitelist.contains_key(&uuid(n))
+        }
+    }
+
+    #[test]
+    fn whitelist_seeds_join_and_ops_or_consoles_change_it_everywhere() {
+        let mut w = world();
+        w.seed(0, vec![entry(1, "h0")]);
+        w.wl_seed(0, vec![entry(5, "")]);
+        w.wl_seed(1, vec![entry(6, "")]);
+        w.wl_seed(1, vec![entry(9, "")]);
+        assert!(w.wl_has(5) && w.wl_has(6) && !w.wl_has(9), "each home's first whitelist joins the list");
+        // An op playing at h1 may add at h1, though h0 seeded them.
+        assert!(w.wl(1, 7, true, Some(1)).contains(&Event::WhitelistChanged));
+        assert!(w.wl_has(7));
+        // Not an op: nothing.
+        w.wl(0, 8, true, Some(5));
+        assert!(!w.wl_has(8));
+        // A console may.
+        w.wl(1, 5, false, None);
+        assert!(!w.wl_has(5));
+    }
+
+    #[test]
+    fn a_whitelist_change_by_someone_who_is_no_longer_op_does_not_count() {
+        let mut w = world();
+        w.seed(0, vec![entry(1, "h0")]);
+        w.wl_seed(0, vec![]);
+        let id = w.propose(0, entry(1, "h0"), false, 1);
+        assert!(w.ops.props[&id].status == Status::Approved);
+        w.wl(0, 7, true, Some(1));
+        assert!(!w.wl_has(7));
     }
 
     #[test]

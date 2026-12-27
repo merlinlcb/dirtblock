@@ -261,6 +261,14 @@ impl Registry {
         self.ops.add_seed(&self.book, stamp, s).into_iter().map(Event::Op).collect()
     }
 
+    pub fn add_wl_seed(&mut self, stamp: &Stamp, s: crate::pb::WhitelistSeed) -> Vec<Event> {
+        self.ops.add_wl_seed(&self.book, stamp, s).into_iter().map(Event::Op).collect()
+    }
+
+    pub fn add_wl(&mut self, stamp: &Stamp, c: crate::pb::WhitelistChange) -> Vec<Event> {
+        self.ops.add_wl(&self.book, stamp, c).into_iter().map(Event::Op).collect()
+    }
+
     pub fn add_op(&mut self, stamp: &Stamp, p: crate::pb::OpProposal) -> Vec<Event> {
         if !crate::ops::valid_proposal(&p) {
             tracing::warn!(from = %p.proposed_by, "ignored an op proposal with a bad signature");

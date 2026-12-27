@@ -77,6 +77,80 @@ final class PluginVotes implements Listener {
         PluginRequest.Builder seed = PluginRequest.newBuilder().setKind("opseed");
         for (OfflinePlayer op : Bukkit.getOperators()) seed.addOps(opEntry(op.getUniqueId(), op.getName()));
         plugin.link().send(Envelope.newBuilder().setRequest(seed).build(), true);
+        // And its whitelist: the first time, it joins the shared whitelist.
+        PluginRequest.Builder wl = PluginRequest.newBuilder().setKind("wlseed");
+        for (OfflinePlayer p : Bukkit.getWhitelistedPlayers()) wl.addOps(opEntry(p.getUniqueId(), p.getName()));
+        plugin.link().send(Envelope.newBuilder().setRequest(wl).build(), true);
+    }
+
+    /** The sync service keeps the shared whitelist; until it has sent one, /whitelist works as usual. */
+    private volatile boolean sharedWhitelist;
+
+    /** The shared whitelist as last sent, by player. */
+    private volatile java.util.Map<UUID, com.merlinlcb.dirtblock.proto.OpEntry> sharedWl = java.util.Map.of();
+
+    /** Make this server's whitelist match the shared one. */
+    private void applyWhitelist(java.util.List<com.merlinlcb.dirtblock.proto.OpEntry> list) {
+        sharedWhitelist = true;
+        java.util.Map<UUID, com.merlinlcb.dirtblock.proto.OpEntry> want = new java.util.HashMap<>();
+        for (com.merlinlcb.dirtblock.proto.OpEntry e : list) want.put(Ids.uuid(e.getPlayerUuid()), e);
+        sharedWl = want;
+        java.util.Set<UUID> have = new java.util.HashSet<>();
+        for (OfflinePlayer p : java.util.List.copyOf(Bukkit.getWhitelistedPlayers())) {
+            have.add(p.getUniqueId());
+            if (!want.containsKey(p.getUniqueId())) {
+                p.setWhitelisted(false);
+                plugin.getLogger().info("Shared whitelist: " + p.getName() + " is off the shared whitelist");
+            }
+        }
+        for (var e : want.entrySet()) {
+            if (have.contains(e.getKey())) continue;
+            OfflinePlayer p = Bukkit.getOfflinePlayer(e.getKey());
+            String name = e.getValue().getPlayerName();
+            if (p.getName() == null && name.matches("[A-Za-z0-9_]{1,16}")) {
+                // Never seen here: the game's own command looks the name up and keeps it in whitelist.json.
+                Bukkit.dispatchCommand(Bukkit.getConsoleSender(), "whitelist add " + name);
+            }
+            if (!Bukkit.getOfflinePlayer(e.getKey()).isWhitelisted()) Bukkit.getOfflinePlayer(e.getKey()).setWhitelisted(true);
+            plugin.getLogger().info("Shared whitelist: " + e.getValue().getPlayerName() + " is on the shared whitelist");
+        }
+    }
+
+    /**
+     * /whitelist add|remove with a shared whitelist: the game runs it here as usual (it looks the
+     * player up), then what changed goes to every home. True if the whitelist is shared.
+     */
+    boolean whitelistCommand(CommandSender sender, String[] w) {
+        if (!sharedWhitelist || w.length < 3) return false;
+        String sub = w[1].toLowerCase(java.util.Locale.ROOT);
+        if (!sub.equals("add") && !sub.equals("remove")) return false;
+        // After the game has run it; a lookup of a new name can take a moment.
+        for (long t : new long[] {1, 40}) Bukkit.getScheduler().runTaskLater(plugin, () -> shareWhitelist(sender), t);
+        return true;
+    }
+
+    /** Send how this server's whitelist differs from the shared one. */
+    private void shareWhitelist(CommandSender sender) {
+        java.util.Map<UUID, com.merlinlcb.dirtblock.proto.OpEntry> was = sharedWl;
+        PluginRequest.Builder r = PluginRequest.newBuilder().setKind("whitelist");
+        java.util.Set<UUID> have = new java.util.HashSet<>();
+        for (OfflinePlayer p : Bukkit.getWhitelistedPlayers()) {
+            have.add(p.getUniqueId());
+            if (!was.containsKey(p.getUniqueId())) r.addOps(opEntry(p.getUniqueId(), p.getName()));
+        }
+        for (var e : was.entrySet()) if (!have.contains(e.getKey())) r.addRemoved(e.getValue());
+        if (r.getOpsCount() == 0 && r.getRemovedCount() == 0) return;
+        if (!plugin.link().connected()) {
+            sender.sendMessage(Component.text("The sync service is not connected: this changed the whitelist here only, and the shared one puts it back.", NamedTextColor.RED));
+            return;
+        }
+        // Counted as sent: the second check must not send it again.
+        java.util.Map<UUID, com.merlinlcb.dirtblock.proto.OpEntry> next = new java.util.HashMap<>(was);
+        for (var e : r.getOpsList()) next.put(Ids.uuid(e.getPlayerUuid()), e);
+        for (var e : r.getRemovedList()) next.remove(Ids.uuid(e.getPlayerUuid()));
+        sharedWl = next;
+        if (sender instanceof Player p) setPlayer(r, p);
+        send(sender, r);
     }
 
     /** The sync service keeps the shared op list; until it has sent one, /op works as usual. */
@@ -184,6 +258,10 @@ final class PluginVotes implements Listener {
         }
         if (n.getOpsAnswer()) {
             applyOps(n.getOpsList());
+            return;
+        }
+        if (n.getWhitelistAnswer()) {
+            applyWhitelist(n.getWhitelistList());
             return;
         }
         if (n.getRequestId() == 0 && !n.getLinesList().isEmpty()) askOpen(); // a new proposal or vote: refresh soon

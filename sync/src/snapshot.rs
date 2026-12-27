@@ -132,6 +132,8 @@ pub fn kept(c: &Change) -> bool {
             | Some(change::Body::Release(_))
             | Some(change::Body::OpSeed(_))
             | Some(change::Body::Op(_))
+            | Some(change::Body::WlSeed(_))
+            | Some(change::Body::Wl(_))
     )
 }
 

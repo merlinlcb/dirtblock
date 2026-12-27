@@ -31,6 +31,8 @@ message Change {
     Release release = 19;     // A new Dirtblock build, signed with the release key
     OpSeed op_seed = 20;      // The ops a home had when shared ops began there
     OpProposal op = 21;       // Ask the ops to make a player an op at every home, or no longer one
+    WhitelistSeed wl_seed = 22; // The whitelist a home had when the shared whitelist began there
+    WhitelistChange wl = 23;    // An op (or a home's console) adds or removes a player on the shared whitelist
   }
 }
 // One op on the shared list, and the home they play at (whose votes speak for them).
@@ -41,6 +43,16 @@ message OpSeed { string home_id = 1; repeated OpEntry ops = 2; bytes host_key = 
 // After the seeds, ops change only by vote: approved once more than half of the ops then say yes
 // (a player being deopped does not vote), before it expires. Votes are ordinary Votes naming
 // this proposal's hash, each cast for one op by that op's home.
+// Like OpSeed, for the whitelist ("dirtblock-wlseed/1"). Only a home's first one counts.
+message WhitelistSeed { string home_id = 1; repeated OpEntry players = 2; bytes host_key = 3; bytes signature = 4; }
+// A player put on (on) or taken off the shared whitelist, signed by the home it was done at
+// ("dirtblock-wl/1" + its hash). Counts if by_uuid was a shared op then, or is empty (that home's
+// console), and the home was a host. The latest change for a player wins.
+message WhitelistChange {
+  OpEntry player = 1; bool on = 2;
+  string home_id = 3; bytes host_key = 4; bytes signature = 5;
+  bytes by_uuid = 6; string by_name = 7; bytes nonce = 8;
+}
 message OpProposal {
   OpEntry player = 1; bool op = 2;
   string proposed_by = 3; bytes proposer_key = 4; bytes signature = 5;
@@ -356,7 +368,9 @@ message PluginRequest {
   uint32 request_id = 6; string path = 7; string name = 8; string version = 9;
   bool remove = 10;
   ClashProposal clash = 11;   // clash: the block to put back (the sync service fills in the rest)
-  repeated OpEntry ops = 12;  // opseed: this server's ops; op: the player (flag = make op)
+  repeated OpEntry ops = 12;  // opseed: this server's ops; op: the player (flag = make op);
+                              // wlseed: this server's whitelist; whitelist: players added
+  repeated OpEntry removed = 13; // whitelist: players taken off
 }
 // Lines for the player who asked (request_id), or for every op (request_id 0)
 message PluginNotice {
@@ -370,6 +384,8 @@ message PluginNotice {
   uint32 restart_in_secs = 9;        // An update is ready: restart now if nobody is on, else warn and restart after this long
   repeated OpEntry ops = 10;         // The shared op list, when ops_answer is set
   bool ops_answer = 11;
+  repeated OpEntry whitelist = 12;   // The shared whitelist, when whitelist_answer is set
+  bool whitelist_answer = 13;
 }
 
 // Mobs (and other shared entities) in the chunks one home runs. The home of the nearest player
