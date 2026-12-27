@@ -11,12 +11,15 @@ people play.
 
 WHAT'S IN THIS ZIP
 ------------------
+There is one zip for Windows (dirtblock-home-windows.zip) and one for Linux
+(dirtblock-home-linux.zip). Use the one for your computer.
+
   plugins/dirtblock-0.1.0.jar   The Minecraft server plugin
-  dirtblock-sync.exe            The program that talks to the other homes (Windows)
-  dirtblock-sync                The same program for Linux
+  dirtblock-sync.exe            The program that talks to the other homes (Windows zip)
+  dirtblock-sync                The same program (Linux zip)
   dirtblock-sync.toml           Settings: you add your home's name here
-  start-windows.bat             Starts everything on Windows
-  start-linux.sh                Starts everything on Linux
+  start-windows.bat             Starts everything (Windows zip)
+  start-linux.sh                Starts everything (Linux zip)
   HOW-TO-SET-UP.txt             This file
   server-icon.png               The picture next to the server in the multiplayer list
   server.properties             Minecraft settings (only the server name; the rest fills in itself)

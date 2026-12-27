@@ -147,6 +147,12 @@ final class Snapshots {
         plugin.getLogger().warning("World copy downloaded: the server stops now, and puts the copy in place when it starts again.");
         Component msg = Component.text("This home is switching to the shared world. Back in a minute.");
         for (Player pl : Bukkit.getOnlinePlayers()) pl.kick(msg);
+        // The start scripts start the game again when this file is there (as after an update).
+        try {
+            Files.write(Bukkit.getWorldContainer().toPath().resolve("dirtblock-restart"), new byte[0]);
+        } catch (IOException e) {
+            plugin.getLogger().warning("World copy: could not leave the restart marker; start the server again by hand: " + e);
+        }
         Bukkit.getScheduler().runTaskLater(plugin, Bukkit::shutdown, 20);
     }
 
