@@ -29,15 +29,15 @@ import java.util.UUID;
  * (/gamemode creative Saia, /kill Saia, /op Saia) is not run here: it goes to that player's home,
  * which runs it and sends back what it printed. /dirtblock run <home> <command> sends any command.
  * The other home runs it only if the sender is an op there too, so being op at one home gives no
- * power at another. /tp <player at another home> just moves you to where they stand. /op,
- * /whitelist, /ban and the like run here too, so a player can be made op everywhere at once.
+ * power at another. /tp <player at another home> just moves you to where they stand. /whitelist,
+ * /ban and the like run here too. /op and /deop are votes among all ops instead (PluginVotes).
  */
 final class RemoteCommands implements Listener {
     /** Commands this home always handles itself. */
     private static final Set<String> LOCAL = Set.of("dirtblock", "db", "reregister", "msg", "tell", "w", "me", "say", "list", "whisper", "teammsg", "tm");
 
     /** Who may play and with what rights: run here as usual, and also at the player's home. */
-    private static final Set<String> ACCESS = Set.of("op", "deop", "whitelist", "ban", "pardon", "kick");
+    private static final Set<String> ACCESS = Set.of("whitelist", "ban", "pardon", "kick");
 
     private final DirtblockPlugin plugin;
 
@@ -61,9 +61,10 @@ final class RemoteCommands implements Listener {
     /** True if the command was for a player at another home and was handled (sent or teleported). */
     private boolean route(CommandSender sender, String cmd) {
         String[] w = cmd.trim().split("\\s+");
-        if (w.length < 2) return false;
         String label = w[0].toLowerCase(Locale.ROOT);
         if (label.contains(":")) label = label.substring(label.indexOf(':') + 1);
+        if (plugin.votes().opCommand(sender, label, w)) return true; // ops are shared: a vote
+        if (w.length < 2) return false;
         if (LOCAL.contains(label)) return false;
         RemotePlayers remote = plugin.remote();
         UUID target = null;
@@ -127,6 +128,12 @@ final class RemoteCommands implements Listener {
             plugin.getLogger().warning(who + " tried /" + c.getCommand() + " here but is not an op here");
             reply(c, List.of("Not run: " + c.getSenderName() + " is not an op at " + c.getTargetHome()
                     + (id == null ? " (commands from a console are never run at another home)" : "") + "."), true);
+            return;
+        }
+        String label = c.getCommand().trim().split("\\s+")[0].toLowerCase(Locale.ROOT);
+        if (label.contains(":")) label = label.substring(label.indexOf(':') + 1);
+        if (plugin.votes().sharedOps() && (label.equals("op") || label.equals("deop"))) {
+            reply(c, List.of("Not run: ops are shared between homes now; /" + label + " at your own home starts a vote."), true);
             return;
         }
         plugin.getLogger().info(who + " ran /" + c.getCommand());

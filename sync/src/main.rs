@@ -17,6 +17,7 @@ mod install;
 mod local;
 mod land;
 mod maint;
+mod ops;
 mod peers;
 mod plugins;
 mod snapshot;

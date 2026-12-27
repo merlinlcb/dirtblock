@@ -130,6 +130,8 @@ pub fn kept(c: &Change) -> bool {
             | Some(change::Body::Registration(_))
             | Some(change::Body::Player(_))
             | Some(change::Body::Release(_))
+            | Some(change::Body::OpSeed(_))
+            | Some(change::Body::Op(_))
     )
 }
 

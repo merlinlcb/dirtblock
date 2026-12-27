@@ -79,6 +79,8 @@ struct State {
     snap_asked: Option<std::time::Instant>,
     /// The game server's Minecraft version, from its ready request.
     game_version: String,
+    /// The game told us its ops this run (see send_ops).
+    ops_seeded: bool,
     /// The newest signed release of Dirtblock itself (crate::update).
     release: Option<pb::Release>,
     up: UpState,
@@ -202,6 +204,8 @@ impl Hub {
                         Some(change::Body::Proposal(p)) => drop(registry.add_proposal(&s, p)),
                         Some(change::Body::Clash(p)) => drop(registry.add_clash(&s, p)),
                         Some(change::Body::Vote(v)) => drop(registry.add_vote(&s, v)),
+                        Some(change::Body::OpSeed(x)) => drop(registry.add_op_seed(&s, x)),
+                        Some(change::Body::Op(p)) => drop(registry.add_op(&s, p)),
                         Some(change::Body::Hosts(l)) => drop(registry.add_host_list(&s, l)),
                         Some(change::Body::Invite(i)) => drop(registry.add_invite(&s, i)),
                         Some(change::Body::Registration(r)) if land::valid_home(&r) => drop(land.add_home(&s, r)),
@@ -246,6 +250,7 @@ impl Hub {
                 snaps: Snapshots::open(&data_dir),
                 snap_asked: None,
                 game_version: String::new(),
+                ops_seeded: false,
                 release,
                 up: UpState::load(&data_dir),
                 countdown: None,
@@ -530,6 +535,20 @@ impl Hub {
                             return;
                         }
                         st.registry.add_vote(stamp, v.clone())
+                    }
+                    Some(change::Body::OpSeed(x)) => {
+                        if !crate::ops::valid_seed(x) {
+                            tracing::warn!(home = %peer_home, "dropped an op seed with a bad signature");
+                            return;
+                        }
+                        st.registry.add_op_seed(stamp, x.clone())
+                    }
+                    Some(change::Body::Op(p)) => {
+                        if !crate::ops::valid_proposal(p) {
+                            tracing::warn!(home = %peer_home, "dropped an op proposal with a bad signature");
+                            return;
+                        }
+                        st.registry.add_op(stamp, p.clone())
                     }
                     Some(change::Body::Hosts(l)) => {
                         if !hosts::valid_list(l) {
@@ -926,6 +945,17 @@ impl Hub {
         Self::send_game(st, &env);
     }
 
+    /// Hand the game the shared op list. Sent only once this home has seeded its own ops, so a
+    /// home that is starting up never deops its ops before they are on the list.
+    fn send_ops(st: &mut State) {
+        if st.game.is_none() || !st.ops_seeded {
+            return;
+        }
+        let ops = st.registry.ops.list.values().cloned().collect();
+        let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { ops, ops_answer: true, ..Default::default() })) };
+        Self::send_game(st, &env);
+    }
+
     /// Save, stamp and pass along a change made by this sync service itself.
     fn local_change(&self, st: &mut State, body: change::Body, player: Vec<u8>) -> pb::Stamp {
         let stamp = st.hlc.now();
@@ -961,6 +991,7 @@ impl Hub {
                     self.hosts_tx.send_replace(cur);
                 }
                 Event::ClashApproved(id) => Self::send_restores(st, &[id]),
+                Event::Op(crate::ops::Event::Changed) => Self::send_ops(st),
                 Event::HostProposed(id) => {
                     let e = &st.registry.book.proposals[&id];
                     let Ok(ih) = <hosts::Hash>::try_from(e.list.invite_sha256.as_slice()) else { continue };
@@ -1081,6 +1112,33 @@ impl Hub {
                 let p = &st.registry.clashes[id].proposal;
                 vec![format!("Clash {} approved: {} goes back to {}.", plugins::short(id), Self::clash_where(p), p.restore_state)]
             }
+            Event::Op(crate::ops::Event::Proposed(id)) => {
+                let p = &st.registry.ops.props[id];
+                if p.status != crate::ops::Status::Pending {
+                    return vec![];
+                }
+                let by = if p.proposal.by_name.is_empty() { "the console".to_string() } else { p.proposal.by_name.clone() };
+                vec![format!(
+                    "Op vote {}: {by} at {} asks to {} at every home ({}). Ops vote: /dirtblock vote {} yes|no",
+                    plugins::short(id), p.proposal.proposed_by, p.what(), p.tally(), plugins::short(id)
+                )]
+            }
+            Event::Op(crate::ops::Event::Voted(id)) => {
+                let p = &st.registry.ops.props[id];
+                if p.status != crate::ops::Status::Pending {
+                    return vec![];
+                }
+                vec![format!("Vote on {} ({}): {}", plugins::short(id), p.what(), p.tally())]
+            }
+            Event::Op(crate::ops::Event::Approved(id)) => {
+                let p = &st.registry.ops.props[id];
+                vec![if p.proposal.op {
+                    format!("Approved {}: {} is an op at every home now.", plugins::short(id), p.name())
+                } else {
+                    format!("Approved {}: {} is no longer an op at any home.", plugins::short(id), p.name())
+                }]
+            }
+            Event::Op(crate::ops::Event::Changed) => vec![],
             Event::HostsChanged(_) => {
                 let cur = st.registry.book.current();
                 vec![format!("Host list version {} approved ({}). Hosts: {}.", cur.version, cur.reason, Self::host_names(cur))]
@@ -1181,6 +1239,11 @@ impl Hub {
                         open.push(format!("{} clash", plugins::short(h)));
                     }
                 }
+                for (h, p) in &st.registry.ops.props {
+                    if p.status == crate::ops::Status::Pending && now <= p.proposal.expires_at {
+                        open.push(format!("{} op: {}", plugins::short(h), p.what()));
+                    }
+                }
                 open.sort();
                 if st.game.is_some() {
                     let n = pb::PluginNotice { request_id: id, open_votes: open, open_answer: true, ..Default::default() };
@@ -1213,6 +1276,22 @@ impl Hub {
                 Self::notify(st, 0, open);
                 return;
             }
+            "opseed" => {
+                // The game's ops, sent at each start. Only the first one counts; it starts this
+                // home's part of the shared list.
+                if !st.registry.ops.seeded.contains(&self.home_id) {
+                    let mut seed = pb::OpSeed { home_id: self.home_id.clone(), ops: r.ops.clone(), ..Default::default() };
+                    crate::ops::sign_seed(&self.key, &mut seed);
+                    let stamp = self.local_change(st, change::Body::OpSeed(seed.clone()), vec![]);
+                    let ev = st.registry.add_op_seed(&stamp, seed);
+                    tracing::info!(ops = r.ops.len(), "this home's ops start the shared op list");
+                    drop(ev);
+                }
+                st.ops_seeded = true;
+                Self::send_ops(st);
+                return;
+            }
+            "op" => self.propose_op(st, &r),
             "propose" => self.propose(st, &r),
             "vote" => self.vote(st, &r),
             "invite" => self.invite(st, &r),
@@ -1378,6 +1457,7 @@ impl Hub {
             Ok((Kind::Plugin, h)) => h,
             Ok((Kind::Hosts, h)) => return self.vote_hosts(st, r, h),
             Ok((Kind::Clash, h)) => return self.vote_clash(st, r, h),
+            Ok((Kind::Op, h)) => return self.vote_op(st, r, h),
             Err(e) => return vec![e],
         };
         let e = &st.registry.entries[&id];
@@ -1399,6 +1479,87 @@ impl Hub {
                 out.extend(lines);
             }
         }
+        out
+    }
+
+    /// An op (or the console) asks to make a player an op at every home, or no longer one.
+    fn propose_op(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
+        let Some(target) = r.ops.first() else { return vec!["Name a player.".into()] };
+        if target.player_uuid.len() != 16 {
+            return vec![format!("{} has never played here, so their id is not known.", target.player_name)];
+        }
+        let ops = &st.registry.ops;
+        if !r.player_uuid.is_empty() && !ops.is_op(&r.player_uuid) {
+            return vec!["Only ops on the shared op list can ask for that.".into()];
+        }
+        if r.flag && ops.is_op(&target.player_uuid) {
+            return vec![format!("{} is an op already.", target.player_name)];
+        }
+        if !r.flag && !ops.is_op(&target.player_uuid) {
+            return vec![format!("{} is not an op.", target.player_name)];
+        }
+        if let Some((h, _)) = ops.props.iter().find(|(_, p)| {
+            p.status == crate::ops::Status::Pending && p.proposal.op == r.flag
+                && p.proposal.player.as_ref().is_some_and(|e| e.player_uuid == target.player_uuid)
+        }) {
+            return vec![format!("That vote is open already: /dirtblock vote {} yes|no", plugins::short(h))];
+        }
+        // An op plays at their registered home; their votes come from there.
+        let mut entry = target.clone();
+        entry.home_id = st.land.home_of(&target.player_uuid).map(|h| h.home_id.clone()).unwrap_or_else(|| self.home_id.clone());
+        let now = hlc::wall_ms();
+        let mut p = pb::OpProposal {
+            player: Some(entry), op: r.flag, proposed_by: self.home_id.clone(),
+            by_uuid: r.player_uuid.clone(), by_name: r.player_name.clone(),
+            expires_at: now + plugins::EXPIRY_MS, nonce: st.next_seq.to_be_bytes().to_vec(), ..Default::default()
+        };
+        crate::ops::sign_proposal(&self.key, &mut p);
+        let id = crate::ops::subject(&p);
+        let stamp = self.local_change(st, change::Body::Op(p.clone()), r.player_uuid.clone());
+        let mut ev = st.registry.add_op(&stamp, p);
+        if !r.player_uuid.is_empty() && st.registry.ops.props[&id].status == crate::ops::Status::Pending {
+            ev.extend(self.cast_vote(st, &id, true, r.player_uuid.clone(), r.player_name.clone()));
+        }
+        let prop = &st.registry.ops.props[&id];
+        let mut out = vec![if prop.status == crate::ops::Status::Approved {
+            format!("Done: {}.", prop.what())
+        } else {
+            format!(
+                "Asked the ops to {} ({}). {}",
+                prop.what(), prop.tally(),
+                if r.player_uuid.is_empty() { "The console does not vote." } else { "You voted yes." }
+            )
+        }];
+        // Tell everyone else; our own reply already says it.
+        let ev: Vec<Event> = ev.into_iter().filter(|e| !matches!(e, Event::Op(crate::ops::Event::Voted(_)))).collect();
+        if ev.iter().any(|e| matches!(e, Event::Op(crate::ops::Event::Approved(_)))) {
+            out.clear();
+        }
+        self.on_events(st, ev);
+        out
+    }
+
+    fn vote_op(&self, st: &mut State, r: &pb::PluginRequest, id: plugins::Hash) -> Vec<String> {
+        if !st.registry.ops.is_op(&r.player_uuid) {
+            return vec!["Only ops on the shared op list vote on ops.".into()];
+        }
+        let p = &st.registry.ops.props[&id];
+        match p.status {
+            crate::ops::Status::Approved => return vec!["That vote has passed already.".into()],
+            crate::ops::Status::Expired => return vec!["That vote has expired; ask again.".into()],
+            _ => {}
+        }
+        if p.proposal.player.as_ref().is_some_and(|e| e.player_uuid == r.player_uuid) {
+            return vec!["You do not vote on your own op.".into()];
+        }
+        let ev = self.cast_vote(st, &id, r.flag, r.player_uuid.clone(), r.player_name.clone());
+        let p = &st.registry.ops.props[&id];
+        let mut out = vec![format!("You voted {} on {} ({}): {}", if r.flag { "yes" } else { "no" }, plugins::short(&id), p.what(), p.tally())];
+        if ev.iter().any(|e| matches!(e, Event::Op(crate::ops::Event::Approved(_)))) {
+            out.clear();
+        }
+        let ev: Vec<Event> = ev.into_iter().filter(|e| !matches!(e, Event::Op(crate::ops::Event::Voted(_)))).collect();
+        self.on_events(st, ev);
         out
     }
 
@@ -1786,6 +1947,8 @@ impl Hub {
                     Some(change::Body::Proposal(p)) => drop(reg.add_proposal(&s, p)),
                     Some(change::Body::Clash(p)) => drop(reg.add_clash(&s, p)),
                     Some(change::Body::Vote(v)) => drop(reg.add_vote(&s, v)),
+                    Some(change::Body::OpSeed(x)) => drop(reg.add_op_seed(&s, x)),
+                    Some(change::Body::Op(p)) => drop(reg.add_op(&s, p)),
                     Some(change::Body::Hosts(l)) => drop(reg.add_host_list(&s, l)),
                     Some(change::Body::Invite(i)) => drop(reg.add_invite(&s, i)),
                     _ => {}
@@ -2196,6 +2359,8 @@ impl Hub {
                 Some(change::Body::Proposal(p)) if st.registry.valid_proposal(p) => drop(st.registry.add_proposal(&s, p.clone())),
                 Some(change::Body::Clash(p)) if plugins::valid_clash(p) => drop(st.registry.add_clash(&s, p.clone())),
                 Some(change::Body::Vote(v)) if st.registry.valid_vote(v) => drop(st.registry.add_vote(&s, v.clone())),
+                Some(change::Body::OpSeed(x)) if crate::ops::valid_seed(x) => drop(st.registry.add_op_seed(&s, x.clone())),
+                Some(change::Body::Op(p)) if crate::ops::valid_proposal(p) => drop(st.registry.add_op(&s, p.clone())),
                 Some(change::Body::Hosts(l)) if hosts::valid_list(l) => drop(st.registry.add_host_list(&s, l.clone())),
                 Some(change::Body::Invite(i)) if hosts::valid_invite(i) => drop(st.registry.add_invite(&s, i.clone())),
                 Some(change::Body::Registration(r)) if land::valid_home(r) => drop(st.land.add_home(&s, r.clone())),

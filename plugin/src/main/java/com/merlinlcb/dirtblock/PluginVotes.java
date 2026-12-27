@@ -73,6 +73,91 @@ final class PluginVotes implements Listener {
 
     private void sendReady() {
         plugin.link().send(Envelope.newBuilder().setRequest(PluginRequest.newBuilder().setKind("ready").setVersion(Bukkit.getMinecraftVersion()).setPath(plugin.jarPath())).build(), true); // never spooled for a later start
+        // This server's ops: the first time, they start this home's part of the shared op list.
+        PluginRequest.Builder seed = PluginRequest.newBuilder().setKind("opseed");
+        for (OfflinePlayer op : Bukkit.getOperators()) seed.addOps(opEntry(op.getUniqueId(), op.getName()));
+        plugin.link().send(Envelope.newBuilder().setRequest(seed).build(), true);
+    }
+
+    /** The sync service keeps the shared op list; until it has sent one, /op works as usual. */
+    private volatile boolean sharedOps;
+
+    boolean sharedOps() { return sharedOps; }
+
+    /** The shared op list as last sent: names of ops who never played here. */
+    private volatile java.util.List<com.merlinlcb.dirtblock.proto.OpEntry> shared = java.util.List.of();
+
+    private static com.merlinlcb.dirtblock.proto.OpEntry opEntry(UUID u, String name) {
+        return com.merlinlcb.dirtblock.proto.OpEntry.newBuilder().setPlayerUuid(Ids.bytes(u)).setPlayerName(name == null ? u.toString() : name).build();
+    }
+
+    /** Make this server's ops match the shared list. An empty list changes nothing. */
+    private void applyOps(java.util.List<com.merlinlcb.dirtblock.proto.OpEntry> list) {
+        if (list.isEmpty()) return;
+        sharedOps = true;
+        shared = java.util.List.copyOf(list);
+        java.util.Set<UUID> want = new java.util.HashSet<>();
+        for (com.merlinlcb.dirtblock.proto.OpEntry e : list) {
+            UUID u = Ids.uuid(e.getPlayerUuid());
+            want.add(u);
+            OfflinePlayer p = Bukkit.getOfflinePlayer(u);
+            if (!p.isOp()) {
+                p.setOp(true);
+                plugin.getLogger().info("Shared ops: " + e.getPlayerName() + " is an op (voted in, or an op at " + e.getHomeId() + ")");
+            }
+        }
+        for (OfflinePlayer op : java.util.List.copyOf(Bukkit.getOperators())) {
+            if (!want.contains(op.getUniqueId())) {
+                op.setOp(false);
+                plugin.getLogger().info("Shared ops: " + op.getName() + " is not on the shared op list; op taken away");
+            }
+        }
+    }
+
+    /**
+     * /op or /deop: with shared ops, a request to the other ops instead. True if handled.
+     * From a player (an op) it counts as their yes vote; the console only asks.
+     */
+    boolean opCommand(CommandSender sender, String label, String[] w) {
+        if (!sharedOps || !(label.equals("op") || label.equals("deop"))) return false;
+        if (w.length < 2) return false; // let the game show its usage
+        if (!plugin.link().connected()) {
+            sender.sendMessage(Component.text("Ops are shared between homes, and the sync service is not connected; try again when it is.", NamedTextColor.RED));
+            return true;
+        }
+        String name = w[1];
+        UUID u = null;
+        String shown = name;
+        Player here = Bukkit.getPlayerExact(name);
+        if (here != null) {
+            u = here.getUniqueId();
+            shown = here.getName();
+        } else if (plugin.remote().byName(name) != null) {
+            u = plugin.remote().byName(name);
+            shown = plugin.remote().nameOf(u);
+        } else {
+            OfflinePlayer p = findPlayer(name);
+            if (p != null) {
+                u = p.getUniqueId();
+                if (p.getName() != null) shown = p.getName();
+            }
+        }
+        if (u == null) {
+            for (com.merlinlcb.dirtblock.proto.OpEntry e : shared) {
+                if (e.getPlayerName().equalsIgnoreCase(name)) {
+                    u = Ids.uuid(e.getPlayerUuid());
+                    shown = e.getPlayerName();
+                }
+            }
+        }
+        if (u == null) {
+            sender.sendMessage(Component.text("No player called " + name + " has played at any home yet.", NamedTextColor.RED));
+            return true;
+        }
+        PluginRequest.Builder r = PluginRequest.newBuilder().setKind("op").setFlag(label.equals("op")).addOps(opEntry(u, shown));
+        if (sender instanceof Player p) setPlayer(r, p);
+        send(sender, r);
+        return true;
     }
 
     /** Ask the sync service which votes are open, for tab completion (the answer comes as a notice). */
@@ -95,6 +180,10 @@ final class PluginVotes implements Listener {
         }
         if (n.getOpenAnswer()) {
             openVotes = java.util.List.copyOf(n.getOpenVotesList());
+            return;
+        }
+        if (n.getOpsAnswer()) {
+            applyOps(n.getOpsList());
             return;
         }
         if (n.getRequestId() == 0 && !n.getLinesList().isEmpty()) askOpen(); // a new proposal or vote: refresh soon

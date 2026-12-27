@@ -150,6 +150,7 @@ pub enum Event {
     ClashVoted(Hash),
     /// Hosts voted to put the earlier block back.
     ClashApproved(Hash),
+    Op(crate::ops::Event),
 }
 
 /// What a proposal id names.
@@ -158,19 +159,21 @@ pub enum Kind {
     Plugin,
     Hosts,
     Clash,
+    Op,
 }
 
 pub struct Registry {
     pub book: HostBook,
     pub entries: HashMap<Hash, Entry>,
     pub clashes: HashMap<Hash, ClashEntry>,
+    pub ops: crate::ops::Ops,
     /// Votes for proposals not seen yet.
     waiting: HashMap<Hash, Vec<(Stamp, Vote)>>,
 }
 
 impl Registry {
     pub fn new(book: HostBook) -> Self {
-        Self { book, entries: HashMap::new(), clashes: HashMap::new(), waiting: HashMap::new() }
+        Self { book, entries: HashMap::new(), clashes: HashMap::new(), ops: Default::default(), waiting: HashMap::new() }
     }
 
     pub fn host_count(&self) -> usize {
@@ -254,6 +257,19 @@ impl Registry {
         self.recount_hosts()
     }
 
+    pub fn add_op_seed(&mut self, stamp: &Stamp, s: crate::pb::OpSeed) -> Vec<Event> {
+        self.ops.add_seed(&self.book, stamp, s).into_iter().map(Event::Op).collect()
+    }
+
+    pub fn add_op(&mut self, stamp: &Stamp, p: crate::pb::OpProposal) -> Vec<Event> {
+        if !crate::ops::valid_proposal(&p) {
+            tracing::warn!(from = %p.proposed_by, "ignored an op proposal with a bad signature");
+            return vec![];
+        }
+        let early = self.waiting.remove(&crate::ops::subject(&p)).unwrap_or_default();
+        self.ops.add_proposal(&self.book, stamp, p, early).into_iter().map(Event::Op).collect()
+    }
+
     /// Approve host lists that have enough votes; plugin votes are then counted again.
     fn recount_hosts(&mut self) -> Vec<Event> {
         let changed = self.book.recount();
@@ -261,6 +277,7 @@ impl Registry {
             return vec![];
         }
         let mut out: Vec<Event> = changed.into_iter().map(Event::HostsChanged).collect();
+        out.extend(self.ops.recompute(&self.book).into_iter().map(Event::Op));
         // Every plugin, approved ones too: votes that arrived before the host list they came
         // after were counted with the wrong hosts. The count is the same at every home once each
         // has the whole log.
@@ -298,6 +315,9 @@ impl Registry {
             let mut out = vec![Event::HostVoted(id)];
             out.extend(self.recount_hosts());
             return out;
+        }
+        if self.ops.has(&id) {
+            return self.ops.add_vote(&self.book, stamp, v).unwrap_or_default().into_iter().map(Event::Op).collect();
         }
         if let Some(e) = self.clashes.get_mut(&id) {
             if e.votes.iter().any(|(s, _)| s == stamp) {
@@ -364,6 +384,7 @@ impl Registry {
             (Kind::Plugin, h) => Ok(h),
             (Kind::Hosts, _) => Err(format!("{prefix} is a host list proposal, not a plugin.")),
             (Kind::Clash, _) => Err(format!("{prefix} is a clash proposal, not a plugin.")),
+            (Kind::Op, _) => Err(format!("{prefix} is an op vote, not a plugin.")),
         }
     }
 
@@ -373,6 +394,7 @@ impl Registry {
         let mut hits: Vec<(Kind, Hash)> = self.entries.keys().filter(|k| hex(&k[..]).starts_with(&prefix)).map(|h| (Kind::Plugin, *h)).collect();
         hits.extend(self.book.find(&prefix).into_iter().map(|h| (Kind::Hosts, h)));
         hits.extend(self.clashes.keys().filter(|k| hex(&k[..]).starts_with(&prefix)).map(|h| (Kind::Clash, *h)));
+        hits.extend(self.ops.find(&prefix).into_iter().map(|h| (Kind::Op, h)));
         if prefix.is_empty() {
             return Err("Give the proposal's id.".into());
         }

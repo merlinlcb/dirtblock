@@ -29,7 +29,23 @@ message Change {
     ClashProposal clash = 17; // Hosts vote to put back the earlier side of a long-split clash
     SignText sign = 18;       // A sign's words, colour, glow and wax
     Release release = 19;     // A new Dirtblock build, signed with the release key
+    OpSeed op_seed = 20;      // The ops a home had when shared ops began there
+    OpProposal op = 21;       // Ask the ops to make a player an op at every home, or no longer one
   }
+}
+// One op on the shared list, and the home they play at (whose votes speak for them).
+message OpEntry { bytes player_uuid = 1; string player_name = 2; string home_id = 3; }
+// The ops a home had the first time it ran with shared ops: they start the shared list. Only a
+// home's first seed counts. Signed by the home (host_key over "dirtblock-opseed/1" + its hash).
+message OpSeed { string home_id = 1; repeated OpEntry ops = 2; bytes host_key = 3; bytes signature = 4; }
+// After the seeds, ops change only by vote: approved once more than half of the ops then say yes
+// (a player being deopped does not vote), before it expires. Votes are ordinary Votes naming
+// this proposal's hash, each cast for one op by that op's home.
+message OpProposal {
+  OpEntry player = 1; bool op = 2;
+  string proposed_by = 3; bytes proposer_key = 4; bytes signature = 5;
+  bytes by_uuid = 6; string by_name = 7;  // The op who asked; empty from a console
+  int64 expires_at = 8; bytes nonce = 9;
 }
 // A new build of Dirtblock itself: the plugin jar and the sync program for Linux and Windows, by
 // SHA-256 and size, signed with the release key (crate::update). Homes fetch the files like
@@ -340,6 +356,7 @@ message PluginRequest {
   uint32 request_id = 6; string path = 7; string name = 8; string version = 9;
   bool remove = 10;
   ClashProposal clash = 11;   // clash: the block to put back (the sync service fills in the rest)
+  repeated OpEntry ops = 12;  // opseed: this server's ops; op: the player (flag = make op)
 }
 // Lines for the player who asked (request_id), or for every op (request_id 0)
 message PluginNotice {
@@ -351,6 +368,8 @@ message PluginNotice {
   repeated string open_votes = 7;     // Answer to "open": each open vote as "<short id> <what it is>", for tab completion
   bool open_answer = 8;              // This notice answers "open" (open_votes may be empty)
   uint32 restart_in_secs = 9;        // An update is ready: restart now if nobody is on, else warn and restart after this long
+  repeated OpEntry ops = 10;         // The shared op list, when ops_answer is set
+  bool ops_answer = 11;
 }
 
 // Mobs (and other shared entities) in the chunks one home runs. The home of the nearest player

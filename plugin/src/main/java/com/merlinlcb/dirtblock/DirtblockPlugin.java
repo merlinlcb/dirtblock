@@ -58,6 +58,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     SyncLink link() { return link; }
     String jarPath() { return getFile().getAbsolutePath(); }
     RemotePlayers remote() { return remote; }
+    PluginVotes votes() { return votes; }
     Maintenance maintenance() { return maintenance; }
     Applied applied() { return applied; }
     Snapshots snapshots() { return snapshots; }
