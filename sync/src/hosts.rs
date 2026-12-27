@@ -306,8 +306,18 @@ impl HostBook {
     }
 
     /// Approve whatever has enough votes now. Returns the hashes of lists approved, in order.
+    ///
+    /// The lists since the last one whose proposal is not known here (the first list, or one
+    /// loaded from a saved file) are worked out again from all the votes known, so a vote that
+    /// arrives late with an earlier stamp can change which list won: every home ends with the same
+    /// lists once it has every vote. A list is never dropped for want of votes not arrived yet:
+    /// when the new count only stops short of the lists already approved, those stay.
     pub fn recount(&mut self) -> Vec<Hash> {
-        let mut out = Vec::new();
+        let base = self.history.iter().rposition(|l| !self.proposals.contains_key(&list_hash(l))).unwrap_or(0);
+        let old: Vec<HostList> = self.history.drain(base + 1..).collect();
+        self.keysets.truncate(base + 1);
+        self.approved = self.history.iter().map(list_hash).collect();
+        let mut new = Vec::new();
         loop {
             let cands = self.candidates();
             let (_, won) = self.replay(&cands);
@@ -316,9 +326,21 @@ impl HostBook {
             l.approved_at = Some(at);
             l.signature.clear();
             self.push(l);
-            out.push(id);
+            new.push(id);
         }
-        out
+        let old_ids: Vec<Hash> = old.iter().map(list_hash).collect();
+        let same = new.iter().zip(&old_ids).take_while(|(a, b)| a == b).count();
+        if same == new.len() {
+            // Nothing new, or a shorter count (votes still to come): keep what was approved.
+            for l in old.into_iter().skip(same) {
+                self.push(l);
+            }
+            return Vec::new();
+        }
+        if same < old_ids.len() {
+            tracing::warn!(version = self.history[base + 1 + same].version, "a late vote changed which host list won; the lists after it are worked out again");
+        }
+        new.split_off(same)
     }
 
     /// The list a host's yes backs now, if any.
@@ -598,6 +620,58 @@ mod tests {
         book.add_vote(&id, &st(t + 2, "h1"), v1);
         assert_eq!(book.recount(), other.recount());
         assert_eq!(list_hash(book.current()), list_hash(other.current()));
+    }
+
+    #[test]
+    fn a_late_earlier_vote_changes_the_winner() {
+        // Three hosts, two lists open at once. h0 and h1 back A first (stamps 2, 3), but h1's vote
+        // for B at stamp 1 reaches this home late: with it, h1 backs B, so A has one yes, and
+        // h2's yes for B (stamp 4) makes B the winner.
+        let t = hlc::wall_ms();
+        let keys: Vec<SecretKey> = (0..4).map(|_| SecretKey::generate()).collect();
+        let genesis: Vec<Host> = keys[..3].iter().enumerate().map(|(i, k)| host(k, &format!("h{i}"))).collect();
+        let mut book = HostBook::genesis(genesis.clone());
+        let mut with_a = genesis.clone();
+        with_a.push(host(&keys[3], "a"));
+        let la = propose(&book, &keys[0], with_a, t);
+        let lb = propose(&book, &keys[1], genesis[..2].to_vec(), t);
+        let (a, b) = (list_hash(&la), list_hash(&lb));
+        book.add_proposal(&st(t, "h0"), la);
+        book.add_proposal(&st(t, "h1"), lb);
+        book.add_vote(&a, &st(t + 2, "h0"), vote(&keys[0], &a, true));
+        book.add_vote(&a, &st(t + 3, "h1"), vote(&keys[1], &a, true));
+        assert_eq!(book.recount(), vec![a]);
+        book.add_vote(&b, &st(t + 4, "h2"), vote(&keys[2], &b, true));
+        assert!(book.recount().is_empty(), "B is not next to the approved A");
+        book.add_vote(&b, &st(t + 1, "h1"), vote(&keys[1], &b, true));
+        assert_eq!(book.recount(), vec![b], "the late vote makes B the winner");
+        assert_eq!(list_hash(book.current()), b);
+        assert_eq!(book.history().len(), 2);
+        assert!(matches!(book.status(&a), Status::Dead));
+    }
+
+    #[test]
+    fn a_saved_list_is_not_dropped_while_votes_are_missing() {
+        let t = hlc::wall_ms();
+        let keys: Vec<SecretKey> = (0..3).map(|_| SecretKey::generate()).collect();
+        let genesis: Vec<Host> = keys[..2].iter().enumerate().map(|(i, k)| host(k, &format!("h{i}"))).collect();
+        let mut book = HostBook::genesis(genesis.clone());
+        let mut with = genesis.clone();
+        with.push(host(&keys[2], "c"));
+        let l = propose(&book, &keys[0], with, t);
+        let id = list_hash(&l);
+        book.add_proposal(&st(t, "h0"), l.clone());
+        book.add_vote(&id, &st(t + 1, "h0"), vote(&keys[0], &id, true));
+        book.add_vote(&id, &st(t + 2, "h1"), vote(&keys[1], &id, true));
+        assert_eq!(book.recount(), vec![id]);
+        // Restart: the saved lists come back first, then the log replays the proposal, then its votes.
+        let mut again = HostBook::from_history(book.history().to_vec());
+        again.add_proposal(&st(t, "h0"), l);
+        assert!(again.recount().is_empty());
+        assert_eq!(list_hash(again.current()), id);
+        again.add_vote(&id, &st(t + 1, "h0"), vote(&keys[0], &id, true));
+        assert!(again.recount().is_empty());
+        assert_eq!(again.history().len(), 2);
     }
 
     #[test]
