@@ -1,13 +1,11 @@
 package com.merlinlcb.dirtblock;
 
-import com.merlinlcb.dirtblock.proto.BlockChange;
 import com.merlinlcb.dirtblock.proto.Change;
 import com.merlinlcb.dirtblock.proto.Envelope;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.World;
 import org.bukkit.block.Block;
-import org.bukkit.block.data.BlockData;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
@@ -16,6 +14,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.world.WorldSaveEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.util.List;
 import java.util.UUID;
 
 public final class DirtblockPlugin extends JavaPlugin implements Listener {
@@ -29,12 +28,19 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private SharedItems items;
     private Applied applied;
     private SharedWorld world;
+    private Hlc hlc;
+    private BlockStamps stamps;
+    private Clashes clashes;
     private volatile boolean reconnected;
     private boolean wasConnected;
     boolean debug;
 
     SyncLink link() { return link; }
     RemotePlayers remote() { return remote; }
+    Hlc hlc() { return hlc; }
+    BlockStamps stamps() { return stamps; }
+    SharedItems items() { return items; }
+    LocalWatcher watcher() { return watcher; }
 
     @Override
     public void onEnable() {
@@ -51,15 +57,21 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         debug = getConfig().getBoolean("debug", false);
         remote = new RemotePlayers();
         remote.sweep();
+        hlc = new Hlc(getDataFolder().toPath().resolve("stamps.properties"), getLogger());
+        stamps = new BlockStamps(this, hlc);
+        clashes = new Clashes(this, getDataFolder().toPath());
         watcher = new LocalWatcher(this);
         applied = new Applied(getDataFolder().toPath().resolve("applied.properties"), getLogger());
         link = new SyncLink(getConfig().getInt("sync-port", 25580), getLogger(),
                 () -> Envelope.newBuilder().setHave(applied.have()).build(),
                 () -> reconnected = true, getDataFolder().toPath().resolve("unsent.bin"));
+        link.stamper = hlc;
         items = new SharedItems(this);
         items.loadGone(getDataFolder().toPath().resolve("items-gone.txt"));
         world = new SharedWorld(this, getDataFolder().toPath().resolve("clock.properties"));
         getServer().getPluginManager().registerEvents(world, this);
+        getServer().getPluginManager().registerEvents(stamps, this);
+        getServer().getPluginManager().registerEvents(clashes, this);
         getServer().getPluginManager().registerEvents(watcher, this);
         getServer().getPluginManager().registerEvents(items, this);
         getServer().getPluginManager().registerEvents(this, this);
@@ -90,6 +102,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         if (applied != null) applied.save();
         if (items != null) items.saveGone();
         if (world != null) world.save();
+        if (stamps != null) stamps.flush();
+        if (hlc != null) hlc.save();
     }
 
     private void tick() {
@@ -125,6 +139,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             case ACTION -> remote.action(env.getAction());
             case PRESENCE -> remote.presence(env.getPresence());
             case GOODBYE -> remote.homeGone(env.getGoodbye().getHomeId());
+            case HELLO -> hlc.setHomeId(env.getHello().getHomeId());
             default -> {}
         }
     }
@@ -132,8 +147,9 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private void receiveChange(Change c) {
         // A catch-up can repeat changes that also came live; apply each once.
         if (!applied.mark(c.getStamp().getHomeId(), c.getHomeSeq())) return;
+        hlc.observe(c.getStamp()); // anything changed here from now on comes after this
         switch (c.getBodyCase()) {
-            case BLOCK -> applyBlock(c.getBlock());
+            case BLOCK -> clashes.apply(c);
             case ITEM -> items.receive(c.getItem());
             case CLOCK -> world.receive(c.getClock());
             case WEATHER -> world.receive(c.getWeather());
@@ -145,19 +161,6 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
             }
             default -> {}
         }
-    }
-
-    /** Set the block without physics: the home that made the change sends its neighbours too. */
-    private void applyBlock(BlockChange bc) {
-        World w = Ids.world(bc.getDimension());
-        if (w == null) {
-            getLogger().warning("Block change for unknown world " + bc.getDimension());
-            return;
-        }
-        BlockData data = Bukkit.createBlockData(bc.getNewState());
-        Block b = w.getBlockAt(bc.getX(), bc.getY(), bc.getZ());
-        b.setBlockData(data, false);
-        if (debug) getLogger().info("applied " + bc.getX() + " " + bc.getY() + " " + bc.getZ() + " " + bc.getNewState());
     }
 
     @Override
@@ -193,6 +196,18 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 World w = sender instanceof Player p ? p.getWorld() : Bukkit.getWorlds().getFirst();
                 Block b = w.getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
                 sender.sendMessage("Block " + b.getX() + " " + b.getY() + " " + b.getZ() + " is " + b.getBlockData().getAsString());
+            }
+            case "clashes" -> {
+                List<String> lines = clashes.recent(args.length > 1 ? Integer.parseInt(args[1]) : 10);
+                if (lines.isEmpty()) sender.sendMessage("No clashes.");
+                lines.forEach(sender::sendMessage);
+            }
+            case "restore" -> {
+                if (args.length < 3 || !(args[2].equals("kept") || args[2].equals("lost"))) {
+                    sender.sendMessage("Usage: /dirtblock restore <clash number> kept|lost");
+                    return true;
+                }
+                sender.sendMessage(clashes.restore(Integer.parseInt(args[1]), args[2].equals("lost")));
             }
             case "say" -> {
                 String text = String.join(" ", java.util.Arrays.copyOfRange(args, 1, args.length));

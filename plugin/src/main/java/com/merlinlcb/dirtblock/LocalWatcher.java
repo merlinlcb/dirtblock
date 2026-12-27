@@ -21,6 +21,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
+import org.bukkit.event.block.BlockDropItemEvent;
 import org.bukkit.event.block.BlockMultiPlaceEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.BlockBurnEvent;
@@ -61,6 +62,11 @@ final class LocalWatcher implements Listener {
     private final Map<UUID, ByteString> lastGear = new HashMap<>();
     /** Blocks touched this tick and their state before, checked next tick. */
     private final Map<Block, String> touched = new LinkedHashMap<>();
+    /** Who changed each touched block, if a player did; and whether they placed it (vs. a neighbour reshaping). */
+    private final Map<Block, UUID> actor = new HashMap<>();
+    private final Map<Block, Boolean> placed = new HashMap<>();
+    /** What breaking a touched block dropped. */
+    private final Map<Block, List<UUID>> drops = new HashMap<>();
     private boolean checkScheduled;
 
     LocalWatcher(DirtblockPlugin plugin) {
@@ -184,21 +190,34 @@ final class LocalWatcher implements Listener {
         } else {
             touch(e.getBlock(), e.getBlockReplacedState().getBlockData().getAsString());
         }
+        actor.put(e.getBlock(), e.getPlayer().getUniqueId());
+        placed.put(e.getBlock(), true);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBreak(BlockBreakEvent e) {
         touch(e.getBlock(), null);
+        actor.put(e.getBlock(), e.getPlayer().getUniqueId());
+    }
+
+    /** Remember what breaking it dropped: if another home broke the same block, only one drop counts. */
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onDrop(BlockDropItemEvent e) {
+        List<UUID> ids = new ArrayList<>();
+        for (org.bukkit.entity.Item it : e.getItems()) ids.add(it.getUniqueId());
+        if (!ids.isEmpty()) drops.put(e.getBlock(), ids);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBucketEmpty(PlayerBucketEmptyEvent e) {
         touch(e.getBlock(), null);
+        actor.put(e.getBlock(), e.getPlayer().getUniqueId());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBucketFill(PlayerBucketFillEvent e) {
         touch(e.getBlock(), null);
+        actor.put(e.getBlock(), e.getPlayer().getUniqueId());
     }
 
     // The world changing blocks by itself at this home: explosions, fire, melting and freezing,
@@ -275,6 +294,12 @@ final class LocalWatcher implements Listener {
         checkScheduled = false;
         List<Map.Entry<Block, String>> list = new ArrayList<>(touched.entrySet());
         touched.clear();
+        Map<Block, UUID> actors = new HashMap<>(actor);
+        Map<Block, Boolean> places = new HashMap<>(placed);
+        Map<Block, List<UUID>> dropped = new HashMap<>(drops);
+        actor.clear();
+        placed.clear();
+        drops.clear();
         boolean moving = false;
         for (Map.Entry<Block, String> e : list) {
             Block b = e.getKey();
@@ -286,13 +311,22 @@ final class LocalWatcher implements Listener {
                 moving = true;
                 continue;
             }
-            BlockChange bc = BlockChange.newBuilder()
+            UUID who = actors.get(b);
+            boolean wasPlaced = places.containsKey(b);
+            List<UUID> broke = dropped.getOrDefault(b, List.of());
+            BlockChange.Builder bc = BlockChange.newBuilder()
                     .setDimension(Ids.dimension(b.getWorld()))
                     .setX(b.getX()).setY(b.getY()).setZ(b.getZ())
                     .setOldState(e.getValue()).setNewState(now)
-                    .build();
-            if (plugin.debug) plugin.getLogger().info("sending " + bc.getX() + " " + bc.getY() + " " + bc.getZ() + " " + now);
-            plugin.link().send(Envelope.newBuilder().setChange(Change.newBuilder().setBlock(bc)).build(), false);
+                    .setPlaced(wasPlaced);
+            for (UUID d : broke) bc.addDrops(Ids.bytes(d));
+            // Stamped here, so the block knows its stamp now: a late, older change will not undo it.
+            com.merlinlcb.dirtblock.proto.Stamp stamp = plugin.hlc().now();
+            plugin.stamps().put(b, new BlockStamps.Rec(stamp, wasPlaced ? who : null, broke));
+            Change.Builder c = Change.newBuilder().setStamp(stamp).setBlock(bc);
+            if (who != null) c.setPlayerId(Ids.bytes(who));
+            if (plugin.debug) plugin.getLogger().info("sending " + b.getX() + " " + b.getY() + " " + b.getZ() + " " + now);
+            plugin.link().send(Envelope.newBuilder().setChange(c).build(), false);
         }
         if (moving && !checkScheduled) {
             checkScheduled = true;

@@ -179,6 +179,18 @@ final class SharedItems implements Listener {
         }
     }
 
+    /**
+     * Remove a drop that turned out to be a duplicate (two homes broke the same block). False if
+     * it was already taken, in which case whoever has it keeps it.
+     */
+    boolean discard(UUID id) {
+        if (gone.containsKey(id)) return false;
+        gone.put(id, true);
+        Item here = byId.remove(id);
+        if (here != null && here.isValid()) here.remove();
+        return true;
+    }
+
     private void send(ItemMove.Builder m) {
         if (plugin.debug) plugin.getLogger().info("item " + Ids.uuid(m.getItemId()) + " -> " + m.getTo());
         plugin.link().send(Envelope.newBuilder().setChange(Change.newBuilder().setItem(m)).build(), false);

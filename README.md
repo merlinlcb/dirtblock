@@ -21,8 +21,21 @@ for all, and each home steers its clock back if it drifts.
 down, is sent what it missed when it comes back. The game server records which changes it already
 holds in `plugins/Dirtblock/applied.properties`, saved with the world. Changes it could not send
 before stopping wait in `plugins/Dirtblock/unsent.bin` and go out on the next start. Old chat is
-not shown again in a catch-up. Clashes (both sides changed the same block while apart) are not
-settled yet: whichever change arrives last is what stays.
+not shown again in a catch-up.
+
+**Clashes.** When two homes change the same block without seeing each other's change (usually
+during a split), every home settles it the same way, so all of them end up with the same world:
+
+- The later change stays, by stamp (time, then a counter, then home id). The game server stamps
+  its own changes and keeps each block's last stamp inside the chunk, so an older change that
+  arrives late, twice or out of order never undoes a newer one.
+- Both versions are saved in `plugins/Dirtblock/clashes.log`. `/dirtblock clashes` lists the
+  latest; `/dirtblock restore <n> kept|lost` puts either version back at every home.
+- A player whose placed block lost gets the block back (on their next join if they are offline).
+- If two homes broke the same block, the earlier break's drop counts and the later one is
+  removed, unless it was already picked up; then both keep it and the server log says so.
+- A change that took a week or more to arrive (a long split) is flagged for a host vote and ops
+  are told. Host voting is not built yet (stage 3), so the later change stays meanwhile.
 
 ## Parts
 
@@ -64,8 +77,9 @@ cd plugin && ./gradlew build              # plugin/build/libs/dirtblock-0.1.0.ja
 
 ## Not in stage 1
 
-- Clash rules: after a split, the later change should win and long splits (1 week or more) go
-  to a host vote. Today the last change to arrive wins.
+- Host votes on long-split clashes (flagged and logged today; the later change stays).
+- Clash numbers are per home, and a clash may be logged more than once at one home when the other
+  side changed the block several times.
 - The change log grows forever (no snapshots or trimming yet).
 - Block contents (signs, chests), items in containers, mobs, redstone wiring and fluids that flow on their own.
 - Crops and grass grow separately at each home, so farms can drift apart.

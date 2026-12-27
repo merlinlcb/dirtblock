@@ -124,6 +124,9 @@ impl Hub {
     pub fn attach_game(&self, tx: mpsc::UnboundedSender<Arc<Vec<u8>>>) {
         let mut st = self.state.lock().unwrap();
         st.game_ready = false;
+        // Tells the game server which home it is, for the stamps it puts on its changes.
+        let hello = pb::Hello { home_id: self.home_id.clone(), protocol: crate::peers::PROTOCOL };
+        let _ = tx.send(Arc::new(frame::encode(&Envelope { body: Some(Body::Hello(hello)) })));
         // Local players reconnect on their own; drop them so a crashed server does not leave ghosts.
         st.presence.retain(|_, (_, local)| !*local);
         for (p, _) in st.presence.values() {
@@ -154,7 +157,17 @@ impl Hub {
             let mut st = self.state.lock().unwrap();
             match &mut env.body {
                 Some(Body::Change(c)) => {
-                    c.stamp = Some(st.hlc.now());
+                    // The game server stamps its own changes, since it must know a block's stamp the
+                    // moment it changes. Keep that stamp; only stamp changes that come without one.
+                    match &mut c.stamp {
+                        Some(s) if s.time_ms > 0 => {
+                            if s.home_id.is_empty() {
+                                s.home_id = self.home_id.clone();
+                            }
+                            st.hlc.observe(s);
+                        }
+                        _ => c.stamp = Some(st.hlc.now()),
+                    }
                     c.home_seq = st.next_seq;
                     st.next_seq += 1;
                     if let Err(e) = st.store.append(c) {

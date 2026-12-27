@@ -33,6 +33,8 @@ message Weather {
 message BlockChange {
   string dimension = 1; sint32 x = 2; sint32 y = 3; sint32 z = 4;
   string old_state = 5; string new_state = 6; bytes block_entity = 7;
+  repeated bytes drops = 8;   // Drop ids of what breaking it dropped: if two homes broke it, one set goes
+  bool placed = 9;            // The player placed this block (not a neighbour changing shape)
 }
 message ItemMove {
   bytes item_id = 1; string from = 2; string to = 3; bytes item = 4;
@@ -128,3 +130,16 @@ message Envelope {
 
 // First frame each way on a connection
 message Hello { string home_id = 1; uint32 protocol = 2; }
+
+// Kept by the game server inside each chunk (never sent): the stamp of the last change to each
+// block, so a late-arriving older change loses to the newer one already there.
+message ChunkStamps {
+  repeated string homes = 1;          // Home ids, referred to by index below
+  repeated BlockStamp blocks = 2;
+}
+message BlockStamp {
+  int32 index = 1;                    // (y << 8) | (z << 4) | x, with x and z inside the chunk
+  int64 time_ms = 2; uint32 counter = 3; uint32 home = 4;
+  bytes player = 5;                   // Who placed it here, if a player at this home did: refunded if it loses
+  repeated bytes drops = 6;           // What breaking it here dropped: removed if another home broke it first
+}

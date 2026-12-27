@@ -36,6 +36,8 @@ final class SyncLink {
     private final Path spool;
     private record Frame(byte[] bytes, boolean live) {}
     private final BlockingQueue<Frame> outbound = new LinkedBlockingQueue<>();
+    /** Stamps changes that were sent without one. */
+    volatile Hlc stamper;
     final Queue<Envelope> inbound = new ConcurrentLinkedQueue<>();
     private volatile boolean running = true;
     private volatile boolean connected;
@@ -58,6 +60,11 @@ final class SyncLink {
     /** Queue a frame. Live frames are dropped while the link is down; changes wait for it. */
     void send(Envelope env, boolean live) {
         if (live && !connected) return;
+        Hlc h = stamper;
+        if (h != null && env.hasChange() && !env.getChange().hasStamp()) {
+            // Every change from this home is stamped by one clock, here in the game server.
+            env = env.toBuilder().setChange(env.getChange().toBuilder().setStamp(h.now())).build();
+        }
         if (outbound.size() >= MAX_QUEUED) {
             log.warning("Sync queue full; dropping a frame. Is dirtblock-sync running?");
             return;
