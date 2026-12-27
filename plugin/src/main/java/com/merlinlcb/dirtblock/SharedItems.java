@@ -69,6 +69,55 @@ final class SharedItems implements Listener {
     /** Drops removed as duplicates, so a second clash on the same block does not report them as taken. */
     private final java.util.Set<UUID> discarded = new java.util.HashSet<>();
 
+    private Journal takes;
+
+    private void took(UUID id, Take t) {
+        taken.put(id, t);
+        if (takes != null) takes.add("t", id.toString(), Journal.fmt(t.stamp()), t.player().toString(), Journal.b64(t.stack().serializeAsBytes()));
+    }
+
+    private Take untook(UUID id) {
+        Take t = taken.remove(id);
+        if (t != null && takes != null) takes.add("x", id.toString());
+        return t;
+    }
+
+    /** Drops players here picked up, read back after a restart or crash, so a clash settling later still finds who took them. */
+    void loadTakes(Path file) {
+        takes = new Journal(file, plugin.getLogger());
+        for (String[] f : takes.load()) {
+            try {
+                UUID id = UUID.fromString(f[1]);
+                if (f[0].equals("t") && f.length >= 5) {
+                    taken.remove(id); // re-added last, in order
+                    taken.put(id, new Take(Journal.stamp(f[2]), UUID.fromString(f[3]), ItemStack.deserializeBytes(Journal.unb64(f[4]))));
+                } else if (f[0].equals("x")) {
+                    taken.remove(id);
+                }
+            } catch (RuntimeException e) {
+                // a line cut short by the crash
+            }
+        }
+        compactTakes();
+    }
+
+    private void compactTakes() {
+        if (takes == null) return;
+        List<String> lines = new ArrayList<>(taken.size());
+        for (Map.Entry<UUID, Take> e : taken.entrySet()) {
+            Take t = e.getValue();
+            lines.add(String.join("\t", "t", e.getKey().toString(), Journal.fmt(t.stamp()), t.player().toString(), Journal.b64(t.stack().serializeAsBytes())));
+        }
+        takes.rewrite(lines);
+    }
+
+    /** Once a second; the file is rewritten when it has grown well past what is kept. */
+    void flushTakes() {
+        if (takes == null) return;
+        if (takes.appended > 20_000) compactTakes();
+        else takes.flush();
+    }
+
     /** The taken list survives restarts: a saved copy can sit in an unloaded chunk for days. */
     void loadGone(Path file) {
         goneFile = file;
@@ -135,10 +184,47 @@ final class SharedItems implements Listener {
         send(m);
     }
 
-    /** Merging differs from home to home, so shared items don't merge. */
+    /** Drops merged into another here: which, and how many. A player elsewhere who picked one up first keeps it. */
+    private record Merged(UUID into, int count) {}
+    private final Map<UUID, Merged> merged = new LinkedHashMap<>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<UUID, Merged> eldest) {
+            return size() > 10_000;
+        }
+    };
+
+    /**
+     * Shared drops merge only one way, the same at every home: into the bigger stack, or with
+     * equal stacks into the one with the smaller id (the game tries both ways round, so the other
+     * way still happens). The new counts follow the next tick.
+     */
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
     public void onMerge(ItemMergeEvent e) {
-        if (idOf(e.getEntity()) != null || idOf(e.getTarget()) != null) e.setCancelled(true);
+        UUID src = idOf(e.getEntity()), into = idOf(e.getTarget());
+        if (src == null && into == null) return;
+        if (src == null || into == null) { e.setCancelled(true); return; }
+        int a = e.getEntity().getItemStack().getAmount(), b = e.getTarget().getItemStack().getAmount();
+        if (b < a || (b == a && into.compareTo(src) > 0)) e.setCancelled(true);
+        if (plugin.debug) plugin.getLogger().info("merge " + src + " (" + a + ") into " + into + " (" + b + "): "
+                + (e.isCancelled() ? "not this way" : "yes") + ", " + String.format("%.2f", e.getEntity().getLocation().distance(e.getTarget().getLocation())) + " apart");
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onMerged(ItemMergeEvent e) {
+        Item from = e.getEntity(), to = e.getTarget();
+        UUID src = idOf(from), into = idOf(to);
+        if (src == null || into == null) return;
+        merged.put(src, new Merged(into, from.getItemStack().getAmount()));
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            // The source's removal (cause MERGE) has gone out already as "gone"; or part of it is left.
+            if (from.isValid()) {
+                merged.remove(src);
+                send(ItemMove.newBuilder().setItemId(Ids.bytes(src)).setFrom("ground").setTo("ground")
+                        .setItem(ByteString.copyFrom(from.getItemStack().serializeAsBytes())));
+            }
+            if (to.isValid()) send(ItemMove.newBuilder().setItemId(Ids.bytes(into)).setFrom("merge:" + src).setTo("ground")
+                    .setItem(ByteString.copyFrom(to.getItemStack().serializeAsBytes())));
+        });
     }
 
     /** Part of a stack taken (full inventory or hopper): tell the others what is left. */
@@ -151,7 +237,7 @@ final class SharedItems implements Listener {
         UUID id = idOf(e.getItem());
         if (id != null && e.getEntity() instanceof org.bukkit.entity.Player p) {
             pickingUp.put(id, p.getUniqueId());
-            taken.put(id, new Take(null, p.getUniqueId(), e.getItem().getItemStack().clone()));
+            took(id, new Take(null, p.getUniqueId(), e.getItem().getItemStack().clone()));
         }
     }
 
@@ -188,7 +274,7 @@ final class SharedItems implements Listener {
                 // Stamped here, to settle it if a player at another home picked up the same drop.
                 com.merlinlcb.dirtblock.proto.Stamp stamp = plugin.hlc().now();
                 Take t = taken.get(id);
-                if (t != null) taken.put(id, new Take(stamp, picker, t.stack()));
+                if (t != null) took(id, new Take(stamp, picker, t.stack()));
                 send(ItemMove.newBuilder().setItemId(Ids.bytes(id)).setFrom("ground").setTo("player:" + picker), stamp);
             }
             default -> {
@@ -219,7 +305,7 @@ final class SharedItems implements Listener {
      */
     boolean discard(UUID id) {
         if (discarded.contains(id)) return true; // already removed by an earlier clash
-        Take t = taken.remove(id);
+        Take t = untook(id);
         if (t != null) {
             // A player here picked up the extra drop: take it back if they still have it.
             discarded.add(id);
@@ -258,7 +344,7 @@ final class SharedItems implements Listener {
         Take mine = taken.get(id);
         if (mine != null && mine.stamp() != null && m.getTo().startsWith("player:")) {
             // A player there picked up the same drop as a player here. The later one gives it back.
-            taken.remove(id);
+            untook(id);
             String name = SharedContainers.name(mine.stack());
             if (Hlc.ORDER.compare(mine.stamp(), c.getStamp()) > 0) {
                 int n = mine.stack().getAmount();
@@ -269,10 +355,30 @@ final class SharedItems implements Listener {
             }
             return;
         }
+        Merged mergedHere = m.getTo().startsWith("player:") ? merged.remove(id) : null;
+        if (mergedHere != null) {
+            // A player there picked up a drop that merged into another here: the pickup stands,
+            // so the merged stack gives back what it took in.
+            Item into = byId.get(mergedHere.into());
+            if (into != null && into.isValid()) {
+                ItemStack st = into.getItemStack();
+                int left = st.getAmount() - mergedHere.count();
+                if (left > 0) into.setItemStack(st.asQuantity(left)); else into.remove();
+                if (left > 0) send(ItemMove.newBuilder().setItemId(Ids.bytes(mergedHere.into())).setFrom("ground").setTo("ground")
+                        .setItem(ByteString.copyFrom(into.getItemStack().serializeAsBytes())));
+            }
+        }
         Item here = byId.get(id);
         if (here != null && !here.isValid()) here = null;
         if (m.getTo().equals("ground")) {
             if (gone.containsKey(id)) return; // Already taken here.
+            if (m.getFrom().startsWith("merge:")) {
+                // Another drop merged into this one there. If a player here picked that one up,
+                // the pickup stands: this stack stays as it is (the merging home takes it back out).
+                UUID src = Ids.parse(m.getFrom().substring(6));
+                Take t = src == null ? null : taken.get(src);
+                if (t != null && t.stamp() != null) return;
+            }
             ItemStack stack = ItemStack.deserializeBytes(m.getItem().toByteArray());
             if (here != null) {
                 here.setItemStack(stack);
