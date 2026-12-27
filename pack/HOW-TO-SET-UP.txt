@@ -18,6 +18,7 @@ WHAT'S IN THIS ZIP
   start-windows.bat             Starts everything on Windows
   start-linux.sh                Starts everything on Linux
   HOW-TO-SET-UP.txt             This file
+  server-icon.png               The picture next to the server in the multiplayer list
 
 
 STEP 1: INSTALL JAVA 25
