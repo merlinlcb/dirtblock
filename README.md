@@ -5,7 +5,7 @@ world; a small sync service links the homes and passes each change along.
 
 Built so far: movement, chat and block changes shared between homes (stage 1), catching up and
 clashes (stage 2), plugins by host vote (stage 3), chests, drops and player inventories
-(stage 4), and mobs, crops, machines and combat (stage 5).
+(stage 4), mobs, crops, machines and combat (stage 5), and growing to many homes (stage 6).
 Players at other homes appear as Mannequins with their name and skin.
 
 Items on the ground are shared too: a dropped item appears at every home, and whoever picks it up
@@ -197,7 +197,44 @@ from the other home kills a mob there, crops grow at one home and match, a hoppe
 items once, and killing the home that runs the farm lets the other carry on (and the first, back
 from its save, doesn't bring killed mobs back).
 
+## Many homes
+
+Every home connects straight to every other home it knows (`peers` in `dirtblock-sync.toml`).
+Homes that are offline are tried again in the background, so a home can stop and start at any
+time without the others doing anything.
+
+- **No change is sent twice over the same path.** Each sync service tells its peers which homes
+  it is linked to. A change from home X is passed on only to peers that are *not* linked to X
+  themselves, so with everyone linked each change crosses the network once per home, not once per
+  pair of homes.
+- **Every 5 seconds each pair of homes compares what it holds** (the newest change from each home
+  with nothing missing below it). Anything one side lacks is sent. This repairs gaps left while
+  links came and went.
+- Positions, looks and other live frames go only over direct links; they are not passed on.
+- A sync service locks its `changes.log`, so a second copy started on the same `data_dir` stops
+  with an error instead of numbering different changes the same.
+
+`dirtblock-sync have [config]` (with that sync service stopped) prints the newest change held
+from each home. `/dirtblock perf` prints tick time and how long changes take to be stored and to
+arrive from other homes, since the last call. `/dirtblock hash x1 y1 z1 x2 y2 z2` prints a
+checksum of the blocks in a box, to compare homes.
+
+`.test/e2e/stage6.sh RUN` runs five real homes (Paper and sync service each) building in one
+area, then starts 20 more homes one every 3 seconds (`simhome`: a sync service with a fake game
+that walks and builds), then stops and restarts random homes, game servers and sync services for
+150 seconds. It checks that the five real worlds match block for block, that all 25 sync services
+end up holding exactly the same changes, and that players' own changes are stored and ticks run
+as fast at 25 homes as at 5. Results are in `.test/s6/RUN/`. `GROW`, `STEADY`, `CHURN` and
+`RATE` (block changes a second per fake home) can be set in the environment.
+
+On one desktop, a run with the defaults (32 drop-outs in 150 seconds) measured: players' own
+changes stored in 4 ms or less (p95) at 5 homes, at 25 and after the drop-outs; changes from other
+homes arriving in about 50 ms (p95); ticks under 1 ms throughout; all five worlds and all 25 change
+logs identical at the end.
+
 ## Not built yet
+- Invites and joining (`/dirtblock invite`, `/dirtblock join`): the host list is set by hand in
+  each home's `peers` today, and every home needs every other home's key.
 
 - Host votes on long-split clashes (flagged and logged today; the later change stays).
 - Clash numbers are per home, and a clash may be logged more than once at one home when the other

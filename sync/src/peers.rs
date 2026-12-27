@@ -51,6 +51,8 @@ struct Net {
 
 /// How long the larger-key home waits without a link before dialing itself.
 const SECOND_DIALER_WAIT: Duration = Duration::from_secs(3);
+/// How often linked homes swap what they have and who they are linked to.
+const RESYNC: Duration = Duration::from_secs(5);
 
 pub async fn run(endpoint: Endpoint, cfg: Config, hub: Hub) -> Result<()> {
     let mut allowed = HashSet::new();
@@ -164,11 +166,27 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> 
         live.write_all(&bytes).await?;
     }
 
+    // Who the peer is, once its Hello arrives.
+    let peer_home: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let writer_home = peer_home.clone();
+    let hub = net.hub.clone();
     let writer = async move {
         // Changes wait for the peer's catch-up; anything before it is in the catch-up too.
         let mut caught_up = false;
+        let mut every = tokio::time::interval(RESYNC);
+        every.tick().await;
         loop {
-            let out: Outbound = match rx.recv().await {
+            let got = tokio::select! {
+                r = rx.recv() => r,
+                _ = every.tick() => {
+                    // Now and then: say what we have, so the peer sends anything we missed while
+                    // links came and went, and who we are linked to.
+                    reliable.write_all(&frame::encode(&Envelope { body: Some(Body::Have(hub.have())) })).await?;
+                    hub.send_links();
+                    continue;
+                }
+            };
+            let out: Outbound = match got {
                 Ok(o) => o,
                 Err(RecvError::Lagged(n)) => {
                     // Frames were lost. Reconnecting runs catch-up again, which repairs it.
@@ -181,7 +199,14 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> 
                 Some(_) => caught_up = true,
                 None if out.from == Some(peer) => continue,
                 None if out.lane == Lane::Reliable && !caught_up => continue,
-                None => {}
+                None => {
+                    if let Some(origin) = &out.origin {
+                        let home = writer_home.lock().unwrap().clone();
+                        if home.is_some_and(|h| hub.has_from_source(&h, origin)) {
+                            continue;
+                        }
+                    }
+                }
             }
             let stream = match out.lane {
                 Lane::Reliable => &mut reliable,
@@ -193,7 +218,6 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> 
     };
 
     // Their two incoming lanes, in either order.
-    let peer_home: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let reader = |mut recv: iroh::endpoint::RecvStream| {
         let hub = net.hub.clone();
         let peer_home = peer_home.clone();
@@ -205,6 +229,7 @@ async fn serve_inner(net: &Net, conn: &Connection, peer: EndpointId, n: u64) -> 
                     anyhow::ensure!(h.protocol == PROTOCOL, "peer speaks protocol {}", h.protocol);
                     tracing::info!(%peer, home = %h.home_id, "linked to home");
                     *peer_home.lock().unwrap() = Some(h.home_id.clone());
+                    hub.linked(&h.home_id);
                     continue;
                 }
                 let home = peer_home.lock().unwrap().clone().unwrap_or_default();

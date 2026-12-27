@@ -1,7 +1,9 @@
 //! The hub joins the game link and the peer links.
 //!
 //! Reliable frames (changes) are stamped, saved to the change log, and passed along to every peer
-//! except the one they came from. Live frames go to direct peers only and are never saved.
+//! except the one they came from and those linked to the home that made the change (they have it
+//! from there). Live frames go to direct peers only and are never saved. Linked peers swap `Have`
+//! every few seconds, so a change missed while links came and went still arrives.
 //!
 //! Catch-up: whoever connects (a peer, or the game server) first says what it has with `Have`.
 //! Until then it is sent no changes; the answer is everything it lacks from the log, oldest
@@ -36,6 +38,8 @@ pub struct Outbound {
     pub to: Option<EndpointId>,
     pub lane: Lane,
     pub bytes: Arc<Vec<u8>>,
+    /// The home that made the change being passed on; peers linked to it are skipped.
+    pub origin: Option<Arc<str>>,
 }
 
 struct State {
@@ -62,6 +66,14 @@ pub struct Hub {
     pub files: Arc<Files>,
     state: Arc<Mutex<State>>,
     to_peers: broadcast::Sender<Outbound>,
+    /// Homes linked to us now, and the homes each of them says it is linked to.
+    links: Arc<Mutex<Links>>,
+}
+
+#[derive(Default)]
+struct Links {
+    mine: std::collections::BTreeSet<String>,
+    theirs: HashMap<String, std::collections::HashSet<String>>,
 }
 
 pub fn is_live(env: &Envelope) -> bool {
@@ -112,6 +124,7 @@ impl Hub {
             key,
             files,
             to_peers,
+            links: Arc::new(Mutex::new(Links::default())),
         }
     }
 
@@ -124,7 +137,11 @@ impl Hub {
     }
 
     fn send_peers(&self, from: Option<EndpointId>, lane: Lane, env: &Envelope) {
-        let _ = self.to_peers.send(Outbound { from, to: None, lane, bytes: Arc::new(frame::encode(env)) });
+        let origin = match &env.body {
+            Some(Body::Change(c)) if from.is_some() => c.stamp.as_ref().map(|s| Arc::from(s.home_id.as_str())),
+            _ => None,
+        };
+        let _ = self.to_peers.send(Outbound { from, to: None, lane, bytes: Arc::new(frame::encode(env)), origin });
     }
 
     /// Send to the game server. Changes wait until it has been caught up: the log holds them.
@@ -320,7 +337,7 @@ impl Hub {
                 let (n, bytes) = Self::catch_up(&mut st, &h.seen, None, None);
                 tracing::info!(home = %peer_home, changes = n, "catching up a home");
                 // Sent even when empty: it tells the link the peer is caught up.
-                let _ = self.to_peers.send(Outbound { from: None, to: Some(peer), lane: Lane::Reliable, bytes: Arc::new(bytes) });
+                let _ = self.to_peers.send(Outbound { from: None, to: Some(peer), lane: Lane::Reliable, bytes: Arc::new(bytes), origin: None });
             }
             Some(Body::Presence(p)) => {
                 if p.online {
@@ -337,6 +354,10 @@ impl Hub {
             Some(Body::Goodbye(_)) => {
                 drop(st);
                 self.peer_gone(peer_home);
+            }
+            Some(Body::Links(l)) => {
+                drop(st);
+                self.links.lock().unwrap().theirs.insert(peer_home.to_string(), l.homes.iter().cloned().collect());
             }
             _ => {}
         }
@@ -357,8 +378,34 @@ impl Hub {
             .collect()
     }
 
+    /// A peer said Hello: tell the others we are linked to it now.
+    pub fn linked(&self, peer_home: &str) {
+        if self.links.lock().unwrap().mine.insert(peer_home.to_string()) {
+            self.send_links();
+        }
+    }
+
+    /// Tell every peer which homes we are linked to.
+    pub fn send_links(&self) {
+        let homes = self.links.lock().unwrap().mine.iter().cloned().collect();
+        self.send_peers(None, Lane::Live, &Envelope { body: Some(Body::Links(pb::Links { homes })) });
+    }
+
+    /// Whether this peer says it is linked to the home that made a change: then it has it.
+    pub fn has_from_source(&self, peer_home: &str, origin: &str) -> bool {
+        self.links.lock().unwrap().theirs.get(peer_home).is_some_and(|h| h.contains(origin))
+    }
+
     /// A peer left or dropped: its players disappear here.
     pub fn peer_gone(&self, peer_home: &str) {
+        let changed = {
+            let mut l = self.links.lock().unwrap();
+            l.theirs.remove(peer_home);
+            l.mine.remove(peer_home)
+        };
+        if changed {
+            self.send_links();
+        }
         let mut st = self.state.lock().unwrap();
         st.presence.retain(|_, (p, local)| *local || p.home_id != peer_home);
         let env = Envelope { body: Some(Body::Goodbye(pb::Goodbye { home_id: peer_home.to_string() })) };

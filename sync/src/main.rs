@@ -32,6 +32,7 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,iroh=warn,noq=warn".into()),
         )
+        .with_writer(std::io::stderr)
         .init();
 
     let mut args = std::env::args().skip(1);
@@ -46,12 +47,24 @@ async fn main() -> Result<()> {
             println!("{}", key.public());
             Ok(())
         }
+        // Print what the change log holds, per home: the highest seq with none missing below it.
+        // For tests and checks; run it only while the service is stopped.
+        "have" => {
+            let cfg = config::Config::load(&cfg_path)?;
+            let store = store::Store::open(&cfg.data_dir)?;
+            let mut have: Vec<_> = store.have().into_iter().collect();
+            have.sort();
+            for (home, seq) in have {
+                println!("{home} {seq}");
+            }
+            Ok(())
+        }
         "run" => {
             let cfg = config::Config::load(&cfg_path)
                 .with_context(|| format!("loading {}", cfg_path.display()))?;
             run(cfg).await
         }
-        other => anyhow::bail!("unknown command {other:?}; use `run [config]` or `id [config]`"),
+        other => anyhow::bail!("unknown command {other:?}; use `run [config]`, `id [config]` or `have [config]`"),
     }
 }
 

@@ -160,8 +160,14 @@ message Envelope {
     Ack ack = 12;                 // Sync service to its own game server only
     Mobs mobs = 13;
     Hit hit = 14;
+    Links links = 15;             // Between sync services only
   }
 }
+
+// The homes a sync service is linked to right now, sent to its peers when that changes and every
+// few seconds. A home does not pass a change on to a peer that is linked to the change's home:
+// that peer has it already.
+message Links { repeated string homes = 1; }
 
 // Homes compare loaded chunks now and then, so a change one of them missed is found and mended.
 // A check carries a short hash of each 16-block-high section; a home whose own hashes differ answers

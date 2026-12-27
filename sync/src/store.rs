@@ -46,6 +46,10 @@ impl Store {
             .create(true)
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
+        // Two services on one log would number different changes the same and split the homes.
+        file.try_lock().map_err(|_| {
+            anyhow::anyhow!("{} is in use by another dirtblock-sync; stop it first", path.display())
+        })?;
         let mut store = Store { file, end: 0, index: HashMap::new(), stamps: HashSet::new(), contiguous: HashMap::new(), latest: None };
 
         let mut rd = BufReader::new(store.file.try_clone()?);

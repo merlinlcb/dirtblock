@@ -37,7 +37,7 @@ final class SyncLink {
     private final Supplier<Envelope> greeting;
     private final Path spool;
     /** A queued frame; key is the stamp of the change it carries, or null. */
-    private record Frame(byte[] bytes, boolean live, Long key) {}
+    private record Frame(byte[] bytes, boolean live, Long key, long queuedAt) {}
     private final BlockingQueue<Frame> outbound = new LinkedBlockingQueue<>();
     /** Changes written to the sync service that it has not yet said it saved: sent again on reconnect. */
     private final java.util.concurrent.ConcurrentSkipListMap<Long, Frame> unacked = new java.util.concurrent.ConcurrentSkipListMap<>();
@@ -45,6 +45,7 @@ final class SyncLink {
     private static Long key(long timeMs, int counter) {
         return (timeMs << 16) | (counter & 0xffff);
     }
+    volatile Perf perf;
     /** Stamps changes that were sent without one. */
     volatile Hlc stamper;
     final Queue<Envelope> inbound = new ConcurrentLinkedQueue<>();
@@ -80,7 +81,7 @@ final class SyncLink {
         }
         Long k = env.hasChange() && env.getChange().hasStamp()
                 ? key(env.getChange().getStamp().getTimeMs(), env.getChange().getStamp().getCounter()) : null;
-        outbound.add(new Frame(env.toByteArray(), live, k));
+        outbound.add(new Frame(env.toByteArray(), live, k, System.nanoTime()));
     }
 
     /** Changes waiting for the sync service to save them. */
@@ -129,7 +130,7 @@ final class SyncLink {
                 Envelope env = Envelope.parseFrom(buf);
                 Long k = env.hasChange() && env.getChange().hasStamp()
                         ? key(env.getChange().getStamp().getTimeMs(), env.getChange().getStamp().getCounter()) : null;
-                outbound.add(new Frame(buf, false, k));
+                outbound.add(new Frame(buf, false, k, System.nanoTime()));
                 n++;
             }
             Files.delete(spool);
@@ -241,7 +242,8 @@ final class SyncLink {
                 in.readFully(buf);
                 Envelope env = Envelope.parseFrom(buf);
                 if (env.hasAck()) {
-                    unacked.remove(key(env.getAck().getTimeMs(), env.getAck().getCounter()));
+                    Frame f = unacked.remove(key(env.getAck().getTimeMs(), env.getAck().getCounter()));
+                    if (f != null && perf != null) perf.acked((System.nanoTime() - f.queuedAt()) / 1_000_000);
                     continue;
                 }
                 inbound.add(env);

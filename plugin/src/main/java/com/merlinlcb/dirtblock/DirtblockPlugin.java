@@ -23,6 +23,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private static final long OLD_CHAT_MS = 2 * 60_000;
 
     private SyncLink link;
+    private final Perf perf = new Perf();
     private RemotePlayers remote;
     private LocalWatcher watcher;
     private SharedItems items;
@@ -84,6 +85,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 () -> Envelope.newBuilder().setHave(applied.have()).build(),
                 () -> reconnected = true, getDataFolder().toPath().resolve("unsent.bin"));
         link.stamper = hlc;
+        link.perf = perf;
         dupes = new Dupes(this, getDataFolder().toPath());
         BlockStamps containerStamps = new BlockStamps(this, hlc, "container-stamps");
         containers = new SharedContainers(this, containerStamps, dupes);
@@ -171,13 +173,16 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         }
         Envelope env;
         int n = 0;
-        while (n++ < MAX_FRAMES_PER_TICK && (env = link.inbound.poll()) != null) {
+        long t0 = System.nanoTime();
+        while (n < MAX_FRAMES_PER_TICK && (env = link.inbound.poll()) != null) {
+            n++;
             try {
                 receive(env);
             } catch (RuntimeException e) {
                 getLogger().warning("Could not apply a frame from sync: " + e);
             }
         }
+        perf.applied(System.nanoTime() - t0, n);
         watcher.tick(Bukkit.getCurrentTick());
         if (Bukkit.getCurrentTick() % 20 == 0) world.tick();
         mobs.tick(Bukkit.getCurrentTick());
@@ -212,6 +217,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     }
 
     private void receiveChange(Change c) {
+        long age = System.currentTimeMillis() - c.getStamp().getTimeMs();
+        if (age < 30_000 && !c.getStamp().getHomeId().equals(hlc.homeId())) perf.arrived(age); // not a catch-up
         if (c.getStamp().getHomeId().equals(hlc.homeId())) {
             // Our own change, made after the last save and lost when this server died: make it again.
             hlc.observe(c.getStamp());
@@ -382,6 +389,32 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                         .forEach(sender::sendMessage);
             }
             case "mobs" -> mobs.list().forEach(sender::sendMessage);
+            case "perf" -> sender.sendMessage(perf.report(link.inbound.size()));
+            // Test helper: one hash of every block in a box, to compare homes quickly.
+            case "hash" -> {
+                if (args.length < 7) return false;
+                World w = Bukkit.getWorlds().getFirst();
+                int[] v = new int[6];
+                for (int i = 0; i < 6; i++) v[i] = Integer.parseInt(args[i + 1]);
+                java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+                int solid = 0;
+                StringBuilder dump = args.length > 7 ? new StringBuilder() : null; // optional file name
+                for (int x = v[0]; x <= v[3]; x++) for (int y = v[1]; y <= v[4]; y++) for (int z = v[2]; z <= v[5]; z++) {
+                    Block b = w.getBlockAt(x, y, z);
+                    if (!b.getType().isAir()) solid++;
+                    String data = b.getBlockData().getAsString();
+                    crc.update(data.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    if (dump != null) dump.append(x).append(' ').append(y).append(' ').append(z).append(' ').append(data).append('\n');
+                }
+                if (dump != null) {
+                    try {
+                        java.nio.file.Files.writeString(getDataFolder().toPath().resolve(args[7].replaceAll("[^A-Za-z0-9._-]", "")), dump);
+                    } catch (java.io.IOException e) {
+                        sender.sendMessage("dump failed: " + e.getMessage());
+                    }
+                }
+                sender.sendMessage("HASH " + Long.toHexString(crc.getValue()) + " solid=" + solid);
+            }
             case "hit" -> sender.sendMessage(combat.testHit(java.util.UUID.fromString(args[1]), Float.parseFloat(args[2])));
             case "propose", "vote", "plugins" -> { return votes.command(sender, sub, args); }
             default -> { return false; }
