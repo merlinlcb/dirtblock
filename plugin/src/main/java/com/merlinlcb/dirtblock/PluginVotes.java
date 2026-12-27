@@ -72,6 +72,7 @@ final class PluginVotes implements Listener {
     }
 
     void receive(PluginNotice n) {
+        for (com.merlinlcb.dirtblock.proto.ClashProposal p : n.getRestoreList()) plugin.clashes().approved(p);
         CommandSender to = n.getRequestId() == 0 ? null : askers.remove(n.getRequestId());
         for (String line : n.getLinesList()) {
             Component c = Component.text("[Dirtblock] " + line, NamedTextColor.GOLD);
@@ -232,6 +233,14 @@ final class PluginVotes implements Listener {
                 UUID u = Ids.parse(args[1]);
                 if (u == null) return false;
                 r.setKind("reregister").setPlayerUuid(Ids.bytes(u)).setPlayerName(args[2]).setArg(n > 3 ? args[3] : "");
+            }
+            case "clash" -> {
+                // restore <n> lost [as <player>], for a long-split clash: propose it for the hosts to vote on.
+                if (!checkVoter(sender, voter)) return true;
+                com.merlinlcb.dirtblock.proto.ClashProposal p = plugin.clashes().proposal(Integer.parseInt(args[1]));
+                if (p == null) return false;
+                r.setKind("clash").setClash(p);
+                setPlayer(r, voter);
             }
             case "maintenance" -> r.setKind("maintenance");
             case "netcut" -> {

@@ -160,6 +160,7 @@ impl Hub {
                     let Some(s) = c.stamp.clone() else { continue };
                     match c.body {
                         Some(change::Body::Proposal(p)) => drop(registry.add_proposal(&s, p)),
+                        Some(change::Body::Clash(p)) => drop(registry.add_clash(&s, p)),
                         Some(change::Body::Vote(v)) => drop(registry.add_vote(&s, v)),
                         Some(change::Body::Hosts(l)) => drop(registry.add_host_list(&s, l)),
                         Some(change::Body::Invite(i)) => drop(registry.add_invite(&s, i)),
@@ -302,6 +303,10 @@ impl Hub {
         st.game = Some(tx);
         self.send_homes(&mut st);
         st.areas_sent.clear();
+        // Clash votes passed while the game was away (or before it last stopped).
+        let passed: Vec<plugins::Hash> = st.registry.clashes.iter()
+            .filter(|(_, e)| matches!(e.status, Status::Approved(_))).map(|(h, _)| *h).collect();
+        Self::send_restores(&mut st, &passed);
         drop(st);
         self.refresh_areas();
         let mut st = self.state.lock().unwrap();
@@ -426,6 +431,13 @@ impl Hub {
                             return;
                         }
                         st.registry.add_proposal(stamp, p.clone())
+                    }
+                    Some(change::Body::Clash(p)) => {
+                        if !plugins::valid_clash(p) {
+                            tracing::warn!(home = %peer_home, "dropped a clash proposal with a bad signature");
+                            return;
+                        }
+                        st.registry.add_clash(stamp, p.clone())
                     }
                     Some(change::Body::Vote(v)) => {
                         if !st.registry.valid_vote(v) {
@@ -675,7 +687,18 @@ impl Hub {
             }
             return;
         }
-        let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { request_id, lines })) };
+        let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { request_id, lines, restore: vec![] })) };
+        Self::send_game(st, &env);
+    }
+
+    /// Hand the game the blocks the hosts voted to put back. The game puts each back only if the
+    /// change it answers still stands there, so sending one again is harmless.
+    fn send_restores(st: &mut State, ids: &[plugins::Hash]) {
+        let restore: Vec<pb::ClashProposal> = ids.iter().filter_map(|id| st.registry.clashes.get(id)).map(|e| e.proposal.clone()).collect();
+        if restore.is_empty() || st.game.is_none() {
+            return;
+        }
+        let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { request_id: 0, lines: vec![], restore })) };
         Self::send_game(st, &env);
     }
 
@@ -713,6 +736,7 @@ impl Hub {
                     }
                     self.hosts_tx.send_replace(cur);
                 }
+                Event::ClashApproved(id) => Self::send_restores(st, &[id]),
                 Event::HostProposed(id) => {
                     let e = &st.registry.book.proposals[&id];
                     let Ok(ih) = <hosts::Hash>::try_from(e.list.invite_sha256.as_slice()) else { continue };
@@ -814,6 +838,25 @@ impl Hub {
                 }
                 vec![format!("Vote on host list {} ({}): {}", plugins::short(id), l.reason, Self::host_tally(st, id))]
             }
+            Event::ClashProposed(id) => {
+                let p = &st.registry.clashes[id].proposal;
+                if !matches!(st.registry.clashes[id].status, Status::Pending) {
+                    return vec![];
+                }
+                vec![format!(
+                    "Clash proposal {}: {} at {} asks to put back {} where {} stands now ({} after a long split). Hosts vote: /dirtblock vote {} yes|no",
+                    plugins::short(id), p.player_name, p.proposed_by, p.restore_state, p.standing_state, Self::clash_where(p),
+                    plugins::short(id)
+                )]
+            }
+            Event::ClashVoted(id) => {
+                let p = &st.registry.clashes[id].proposal;
+                vec![format!("Vote on clash {} ({}): {}", plugins::short(id), Self::clash_where(p), Self::clash_tally(st, id))]
+            }
+            Event::ClashApproved(id) => {
+                let p = &st.registry.clashes[id].proposal;
+                vec![format!("Clash {} approved: {} goes back to {}.", plugins::short(id), Self::clash_where(p), p.restore_state)]
+            }
             Event::HostsChanged(_) => {
                 let cur = st.registry.book.current();
                 vec![format!("Host list version {} approved ({}). Hosts: {}.", cur.version, cur.reason, Self::host_names(cur))]
@@ -913,6 +956,7 @@ impl Hub {
                 vec![format!("Test: links to other homes {}.", if r.flag { "cut" } else { "restored" })]
             }
             "claim" => self.claim(st, &r),
+            "clash" => self.propose_clash(st, &r),
             "unclaim" => self.unclaim(st, &r),
             "areas" => self.areas_list(st),
             "homeof" => self.home_line(st, &r),
@@ -1029,6 +1073,7 @@ impl Hub {
         let id = match st.registry.find_any(&r.arg) {
             Ok((Kind::Plugin, h)) => h,
             Ok((Kind::Hosts, h)) => return self.vote_hosts(st, r, h),
+            Ok((Kind::Clash, h)) => return self.vote_clash(st, r, h),
             Err(e) => return vec![e],
         };
         let e = &st.registry.entries[&id];
@@ -1094,6 +1139,97 @@ impl Hub {
         if !st.installer.enabled() {
             out.push("This home's sync service has no game_dir set, so it installs nothing.".into());
         }
+        let mut clashes: Vec<_> = st.registry.clashes.iter().collect();
+        clashes.sort_by(|a, b| hlc::cmp(&a.1.stamp, &b.1.stamp));
+        for (h, e) in clashes {
+            let status = match &e.status {
+                Status::Approved(_) => "approved".to_string(),
+                Status::Rejected => "rejected".to_string(),
+                Status::Pending if hlc::wall_ms() > e.proposal.expires_at => "expired".to_string(),
+                Status::Expired => "expired".to_string(),
+                Status::Pending => format!("pending: {}", Self::clash_tally(st, h)),
+            };
+            out.push(format!(
+                "{} clash at {}: put back {} by {}@{} - {status}",
+                plugins::short(h), Self::clash_where(&e.proposal), e.proposal.restore_state, e.proposal.player_name, e.proposal.proposed_by
+            ));
+        }
+        out
+    }
+
+    fn clash_where(p: &pb::ClashProposal) -> String {
+        format!("{} {} {} ({})", p.x, p.y, p.z, p.dimension)
+    }
+
+    fn clash_tally(st: &State, id: &plugins::Hash) -> String {
+        let (yes, no) = st.registry.clash_tally(id);
+        format!("{yes}/{} hosts yes ({} needed), {no} no", st.registry.host_count(), st.registry.majority())
+    }
+
+    /// An op asks the hosts to put back the earlier side of a long-split clash.
+    fn propose_clash(&self, st: &mut State, r: &pb::PluginRequest) -> Vec<String> {
+        if r.player_uuid.len() != 16 {
+            return vec!["Proposals are made by an opped player (from the console: as <player>).".into()];
+        }
+        if !st.registry.is_host(self.key.public().as_bytes()) {
+            return vec!["Only a host home can propose this.".into()];
+        }
+        let Some(c) = &r.clash else { return vec!["No clash given.".into()] };
+        if c.standing.is_none() || c.restore_state.is_empty() {
+            return vec!["No clash given.".into()];
+        }
+        let mut p = pb::ClashProposal {
+            proposed_by: self.home_id.clone(),
+            expires_at: hlc::wall_ms() + plugins::EXPIRY_MS,
+            player_name: r.player_name.clone(),
+            player_uuid: r.player_uuid.clone(),
+            ..c.clone()
+        };
+        plugins::sign_clash(&self.key, &mut p);
+        let id = plugins::clash_subject(&p);
+        if let Some((h, _)) = st.registry.clashes.iter().find(|(_, e)| {
+            let q = &e.proposal;
+            q.dimension == p.dimension && q.x == p.x && q.y == p.y && q.z == p.z && q.standing == p.standing && q.restore_state == p.restore_state
+        }) {
+            return vec![format!("That is proposed already as {}. Vote with /dirtblock vote {} yes|no", plugins::short(h), plugins::short(h))];
+        }
+        let stamp = self.local_change(st, change::Body::Clash(p.clone()), r.player_uuid.clone());
+        let mut events = st.registry.add_clash(&stamp, p.clone());
+        // Proposing counts as this home's yes.
+        events.extend(self.cast_vote(st, &id, true, r.player_uuid.clone(), r.player_name.clone()));
+        let approved = events.iter().any(|e| matches!(e, Event::ClashApproved(_)));
+        let mut out = vec![format!(
+            "Proposed putting back {} at {} as {}. It needs a yes from {} of {} hosts within 7 days; your home voted yes.",
+            p.restore_state, Self::clash_where(&p), plugins::short(&id), st.registry.majority(), st.registry.host_count()
+        )];
+        if approved {
+            out.push("Approved already: the block goes back now.".into());
+        } else {
+            out.push(format!("Other hosts vote with /dirtblock vote {} yes|no", plugins::short(&id)));
+        }
+        let ann: Vec<Event> = events.into_iter().filter(|e| !matches!(e, Event::ClashVoted(_))).collect();
+        self.on_events(st, ann);
+        out
+    }
+
+    fn vote_clash(&self, st: &mut State, r: &pb::PluginRequest, id: plugins::Hash) -> Vec<String> {
+        if !st.registry.is_host(self.key.public().as_bytes()) {
+            return vec!["Only host homes vote on clashes.".into()];
+        }
+        match &st.registry.clashes[&id].status {
+            Status::Approved(_) => return vec!["That clash vote has passed already.".into()],
+            Status::Rejected => return vec!["That clash vote was turned down.".into()],
+            _ if hlc::wall_ms() > st.registry.clashes[&id].proposal.expires_at => return vec!["That clash vote has expired.".into()],
+            _ => {}
+        }
+        let ev = self.cast_vote(st, &id, r.flag, r.player_uuid.clone(), r.player_name.clone());
+        let out = vec![format!(
+            "This home votes {} on clash {} ({}) for {}. {}",
+            if r.flag { "yes" } else { "no" }, plugins::short(&id), Self::clash_where(&st.registry.clashes[&id].proposal),
+            r.player_name, Self::clash_tally(st, &id)
+        )];
+        let ann: Vec<Event> = ev.into_iter().filter(|e| matches!(e, Event::ClashApproved(_))).collect();
+        self.on_events(st, ann);
         out
     }
 
@@ -1338,6 +1474,7 @@ impl Hub {
                 let Some(s) = c.stamp.clone() else { continue };
                 match c.body {
                     Some(change::Body::Proposal(p)) => drop(reg.add_proposal(&s, p)),
+                    Some(change::Body::Clash(p)) => drop(reg.add_clash(&s, p)),
                     Some(change::Body::Vote(v)) => drop(reg.add_vote(&s, v)),
                     Some(change::Body::Hosts(l)) => drop(reg.add_host_list(&s, l)),
                     Some(change::Body::Invite(i)) => drop(reg.add_invite(&s, i)),

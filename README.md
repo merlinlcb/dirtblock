@@ -37,8 +37,13 @@ during a split), every home settles it the same way, so all of them end up with 
 - A player whose placed block lost gets the block back (on their next join if they are offline).
 - If two homes broke the same block, the earlier break's drop counts and the later one is
   removed, unless it was already picked up; then both keep it and the server log says so.
-- A change that took a week or more to arrive (a long split) is flagged for a host vote and ops
-  are told. Host voting is not built yet (stage 3), so the later change stays meanwhile.
+- If the older of the two changes is a week or more old (both sides of a long split changed the
+  block), the clash is flagged for the hosts and ops are told. The later change stays meanwhile.
+  `/dirtblock restore <n> lost` on a flagged clash does not put the block back at once: it
+  proposes it, and the hosts vote with `/dirtblock vote <id> yes|no` (a majority of hosts within
+  7 days; one opped player is enough). When it passes, the home that proposed it puts the block
+  back, but only if nothing has changed that block since the proposal; otherwise the newer change
+  stays. Clashes from shorter splits still restore at once.
 
 **Chunk checks.** Homes also compare chunks now and then: the chunks around their players, in
 turn, and any chunk changed here about three seconds after the change. Each check carries a short
@@ -50,6 +55,16 @@ distance and others, set in `check-ignore-properties`) are left out. Every block
 written to `plugins/Dirtblock/repairs.log`. Each line there is a change the server did not catch
 at the time, so the log shows which gaps to close. `/dirtblock check` checks the chunk you stand
 in and prints the counts.
+
+**Nightly check.** Each home notes every chunk it changes (in
+`plugins/Dirtblock/nightly-chunks.txt`, kept across restarts). Every night at `nightly-check-at`
+(local time, 04:00 by default) it checks each of those chunks with the other homes in the same
+way, loading them if they are unloaded, `nightly-checks-per-second` at a time (4 by default),
+and then starts a fresh list. Since every home sweeps the chunks it changed, together they cover
+every chunk changed that day, even ones nobody is near. A home that was off at check time runs
+the check when it next starts, once per night. `/dirtblock nightly` runs it at once; `/dirtblock
+status` shows how many chunks are noted and when it last ran.
+
 
 **Player counts.** The server list counts and names the players at every home. The tab list's
 footer shows who is playing at the other homes.
@@ -341,7 +356,8 @@ Players registered to the area's home are let through as usual, even while their
   orders, they could apply different lists before the late votes arrive (it needs two lists open
   at once and a near tie).
 - Join codes hold IPv4 addresses only, taken from `announce`; set it on homes that invite.
-- Host votes on long-split clashes (flagged and logged today; the later change stays).
+- A passed long-split vote is carried out by the home that proposed it; if that home never comes
+  back, the block stays as it is (any host can propose it again).
 - Clash numbers are per home, and a clash may be logged more than once at one home when the other
   side changed the block several times.
 - The change log grows forever (no snapshots or trimming yet).

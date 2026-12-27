@@ -26,6 +26,7 @@ message Change {
     HostList hosts = 14;      // A proposed new host list
     Invite invite = 15;
     Claim claim = 16;
+    ClashProposal clash = 17; // Hosts vote to put back the earlier side of a long-split clash
   }
 }
 // The day clock: from set_at_ms on, the time is full_time plus one tick per 50 ms of wall time.
@@ -169,6 +170,18 @@ message Vote {
   bytes player_uuid = 7;      // The opped player who cast it; the home signs for them
   string player_name = 8;
 }
+// After a long split both sides changed a block; the later change stands. Hosts may vote to put
+// the earlier one back. Approved, each home puts it back only if `standing` is still the block's stamp.
+message ClashProposal {
+  string dimension = 1; sint32 x = 2; sint32 y = 3; sint32 z = 4;
+  string restore_state = 5;   // The earlier block, to put back
+  string standing_state = 6;  // The block there now (shown only)
+  Stamp standing = 7;         // The change there now
+  string proposed_by = 8; bytes proposer_key = 9;
+  bytes signature = 10;       // proposer_key over "dirtblock-clash/1" + subject
+  int64 expires_at = 11;
+  string player_name = 12; bytes player_uuid = 13;
+}
 message FileRequest { bytes sha256 = 1; uint64 offset = 2; uint32 length = 3; }
 message FilePiece { bytes sha256 = 1; uint64 offset = 2; bytes data = 3; }
 
@@ -288,9 +301,13 @@ message PluginRequest {
   bytes player_uuid = 4; string player_name = 5;
   uint32 request_id = 6; string path = 7; string name = 8; string version = 9;
   bool remove = 10;
+  ClashProposal clash = 11;   // clash: the block to put back (the sync service fills in the rest)
 }
 // Lines for the player who asked (request_id), or for every op (request_id 0)
-message PluginNotice { uint32 request_id = 1; repeated string lines = 2; }
+message PluginNotice {
+  uint32 request_id = 1; repeated string lines = 2;
+  repeated ClashProposal restore = 3; // Approved by the hosts: put these back if still standing
+}
 
 // Mobs (and other shared entities) in the chunks one home runs. The home of the nearest player
 // runs a chunk; the others keep frozen copies and follow these. Live: never stored.

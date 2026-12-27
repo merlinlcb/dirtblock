@@ -3,6 +3,7 @@ package com.merlinlcb.dirtblock;
 import com.google.protobuf.ByteString;
 import com.merlinlcb.dirtblock.proto.BlockChange;
 import com.merlinlcb.dirtblock.proto.Change;
+import com.merlinlcb.dirtblock.proto.ClashProposal;
 import com.merlinlcb.dirtblock.proto.Stamp;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
@@ -36,12 +37,17 @@ import java.util.UUID;
  * <li>A player here whose placed block lost gets it back.</li>
  * <li>Two homes broke the same block: the earlier break's drop counts and the later one's is
  * removed, unless someone already picked it up (then both keep it, and it is logged).</li>
- * <li>A change that took a week or more to arrive (a long split) is flagged for the hosts to vote
- * on. Until host votes exist, the later change stays meanwhile and a host can restore.</li>
+ * <li>A clash where the older change is a week or more old (both sides of a long split changed the
+ * block) is flagged for the hosts to vote on. The later change stays meanwhile; {@code /dirtblock
+ * restore N lost} proposes putting the other back, and once a majority of hosts vote yes the home
+ * that proposed it puts it back, if nothing has changed the block since.</li>
  * </ul>
  */
 final class Clashes implements Listener {
     static final long LONG_SPLIT_MS = 7L * 24 * 3600 * 1000;
+
+    /** How old the older change of a clash must be for the hosts to vote (hidden setting long-split-seconds, for tests). */
+    private final long longSplitMs;
 
     private final DirtblockPlugin plugin;
     private final Path logFile;
@@ -52,6 +58,7 @@ final class Clashes implements Listener {
         this.plugin = plugin;
         this.logFile = dir.resolve("clashes.log");
         this.refundFile = dir.resolve("refunds.txt");
+        this.longSplitMs = plugin.getConfig().getLong("long-split-seconds", LONG_SPLIT_MS / 1000) * 1000;
         try {
             if (Files.exists(logFile)) nextId = (int) Files.lines(logFile).count() + 1;
         } catch (IOException e) {
@@ -82,7 +89,8 @@ final class Clashes implements Listener {
         String now = b.getBlockData().getAsString();
         // Changes from one home are made in order, each knowing the last; only different homes clash.
         boolean otherHome = cur != null && !cur.stamp().getHomeId().equals(rs.getHomeId());
-        boolean late = System.currentTimeMillis() - rs.getTimeMs() >= LONG_SPLIT_MS;
+        // Judged by the older of the two changes, so every home flags the same clashes.
+        boolean late = cur != null && System.currentTimeMillis() - Math.min(rs.getTimeMs(), cur.stamp().getTimeMs()) >= longSplitMs;
         boolean bothBroke = otherHome && isAir(now) && isAir(bc.getNewState()) && !isAir(bc.getOldState());
         List<UUID> theirDrops = new ArrayList<>();
         for (ByteString d : bc.getDropsList()) theirDrops.add(Ids.uuid(d));
@@ -129,7 +137,7 @@ final class Clashes implements Listener {
         plugin.getLogger().info("Clash #" + id + " at " + where + ": kept " + kept + ", saved " + lost);
         if (late) {
             Component msg = Component.text("[Dirtblock] Both sides of a long split changed " + where
-                    + ". The later change stays for now; hosts can put the other back with /dirtblock restore " + id + " lost");
+                    + " (kept " + kept + ", lost " + lost + "). The later change stays; to propose putting the other back for the hosts to vote on: /dirtblock restore " + id + " lost");
             for (Player p : Bukkit.getOnlinePlayers()) if (p.isOp()) p.sendMessage(msg);
         }
     }
@@ -214,13 +222,60 @@ final class Clashes implements Listener {
         }
     }
 
+    private String[] find(int id) throws IOException {
+        if (!Files.exists(logFile)) return null;
+        for (String line : Files.readAllLines(logFile)) {
+            String[] f = line.split("\t", -1);
+            if (f.length >= 11 && f[0].equals(Integer.toString(id))) return f;
+        }
+        return null;
+    }
+
+    private static Stamp parseStamp(String s) {
+        int dot = s.indexOf('.'), at = s.indexOf('@');
+        return Stamp.newBuilder().setTimeMs(Long.parseLong(s.substring(0, dot)))
+                .setCounter(Integer.parseInt(s.substring(dot + 1, at))).setHomeId(s.substring(at + 1)).build();
+    }
+
+    /** For a long-split clash: the proposal to put the losing version back, for the hosts to vote on; else null. */
+    ClashProposal proposal(int id) {
+        try {
+            String[] f = find(id);
+            if (f == null || !f[10].equals("vote")) return null;
+            return ClashProposal.newBuilder().setDimension(f[2]).setX(Integer.parseInt(f[3])).setY(Integer.parseInt(f[4]))
+                    .setZ(Integer.parseInt(f[5])).setStandingState(f[6]).setStanding(parseStamp(f[7])).setRestoreState(f[8]).build();
+        } catch (IOException | RuntimeException e) {
+            plugin.getLogger().warning("Could not read clash #" + id + ": " + e);
+            return null;
+        }
+    }
+
+    /**
+     * The hosts approved putting a block back. The home that proposed it makes the change (the others
+     * get it from there), and only while the block is still what was voted on.
+     */
+    void approved(ClashProposal p) {
+        if (!p.getProposedBy().equals(plugin.protect().selfHome())) return;
+        World w = Ids.world(p.getDimension());
+        if (w == null) return;
+        Block b = w.getBlockAt(p.getX(), p.getY(), p.getZ());
+        BlockStamps.Rec cur = plugin.stamps().get(b);
+        if (cur == null || Hlc.ORDER.compare(cur.stamp(), p.getStanding()) != 0) return; // done already, or changed since
+        plugin.watcher().touch(b, null);
+        SharedContainers.setQuietly(b, Bukkit.createBlockData(p.getRestoreState()));
+        String msg = "The hosts voted to put back " + p.getRestoreState() + " at " + p.getX() + " " + p.getY() + " " + p.getZ()
+                + " (proposed by " + p.getPlayerName() + "); done.";
+        plugin.getLogger().info(msg);
+        Component c = Component.text("[Dirtblock] " + msg);
+        for (Player op : Bukkit.getOnlinePlayers()) if (op.isOp()) op.sendMessage(c);
+    }
+
     /** Put back either version of a clash, as a new change made here, so every home gets it. */
     String restore(int id, boolean lost) {
         try {
-            if (!Files.exists(logFile)) return "No clashes yet.";
-            for (String line : Files.readAllLines(logFile)) {
-                String[] f = line.split("\t", -1);
-                if (f.length < 11 || !f[0].equals(Integer.toString(id))) continue;
+            String[] f = find(id);
+            if (f == null) return "No clash #" + id;
+            {
                 World w = Ids.world(f[2]);
                 if (w == null) return "Unknown world " + f[2];
                 Block b = w.getBlockAt(Integer.parseInt(f[3]), Integer.parseInt(f[4]), Integer.parseInt(f[5]));
@@ -230,7 +285,6 @@ final class Clashes implements Listener {
                 SharedContainers.setQuietly(b, data);
                 return "Restored " + b.getX() + " " + b.getY() + " " + b.getZ() + " to " + state;
             }
-            return "No clash #" + id;
         } catch (IOException | RuntimeException e) {
             return "Could not restore: " + e;
         }

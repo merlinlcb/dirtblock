@@ -8,10 +8,12 @@
 //! - Any home can check every signature itself against the host list, so all homes reach the same
 //!   answer from the same changes, in whatever order they arrive. A vote counts only if its home
 //!   was a host when it was cast (the host list changes by vote too: see `hosts`).
+//! - Clash proposals (put back the earlier side of a long-split clash) use the same votes, and
+//!   pass on more than half of all hosts voting yes, cast by at least one opped player.
 
 use crate::hlc;
 use crate::hosts::{self, HostBook};
-use crate::pb::{HostList, Invite, PluginProposal, Stamp, Vote};
+use crate::pb::{ClashProposal, HostList, Invite, PluginProposal, Stamp, Vote};
 use iroh::SecretKey;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -34,6 +36,29 @@ fn proposal_msg(subject: &Hash) -> Vec<u8> {
     let mut m = b"dirtblock-proposal/1".to_vec();
     m.extend_from_slice(subject);
     m
+}
+
+/// The hash a vote on a clash names: the proposal without its signature.
+pub fn clash_subject(p: &ClashProposal) -> Hash {
+    let mut q = p.clone();
+    q.signature.clear();
+    Sha256::digest(q.encode_to_vec()).into()
+}
+
+fn clash_msg(subject: &Hash) -> Vec<u8> {
+    let mut m = b"dirtblock-clash/1".to_vec();
+    m.extend_from_slice(subject);
+    m
+}
+
+pub fn sign_clash(key: &SecretKey, p: &mut ClashProposal) {
+    p.proposer_key = key.public().as_bytes().to_vec();
+    p.signature.clear();
+    p.signature = key.sign(&clash_msg(&clash_subject(p))).to_bytes().to_vec();
+}
+
+pub fn valid_clash(p: &ClashProposal) -> bool {
+    p.standing.is_some() && !p.restore_state.is_empty() && check(&p.proposer_key, &p.signature, &clash_msg(&clash_subject(p)))
 }
 
 fn vote_msg(v: &Vote) -> Vec<u8> {
@@ -101,6 +126,14 @@ impl Entry {
     }
 }
 
+#[derive(Clone)]
+pub struct ClashEntry {
+    pub proposal: ClashProposal,
+    pub stamp: Stamp,
+    pub votes: Vec<(Stamp, Vote)>,
+    pub status: Status,
+}
+
 /// Something worth telling the ops about.
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -113,6 +146,10 @@ pub enum Event {
     HostVoted(Hash),
     /// A new host list was approved (its hash).
     HostsChanged(Hash),
+    ClashProposed(Hash),
+    ClashVoted(Hash),
+    /// Hosts voted to put the earlier block back.
+    ClashApproved(Hash),
 }
 
 /// What a proposal id names.
@@ -120,18 +157,20 @@ pub enum Event {
 pub enum Kind {
     Plugin,
     Hosts,
+    Clash,
 }
 
 pub struct Registry {
     pub book: HostBook,
     pub entries: HashMap<Hash, Entry>,
+    pub clashes: HashMap<Hash, ClashEntry>,
     /// Votes for proposals not seen yet.
     waiting: HashMap<Hash, Vec<(Stamp, Vote)>>,
 }
 
 impl Registry {
     pub fn new(book: HostBook) -> Self {
-        Self { book, entries: HashMap::new(), waiting: HashMap::new() }
+        Self { book, entries: HashMap::new(), clashes: HashMap::new(), waiting: HashMap::new() }
     }
 
     pub fn host_count(&self) -> usize {
@@ -177,6 +216,21 @@ impl Registry {
         vec![if approved { Event::Approved(id) } else { Event::Proposed(id) }]
     }
 
+    pub fn add_clash(&mut self, stamp: &Stamp, p: ClashProposal) -> Vec<Event> {
+        if !valid_clash(&p) {
+            tracing::warn!(from = %p.proposed_by, "ignored a clash proposal with a bad signature");
+            return vec![];
+        }
+        let id = clash_subject(&p);
+        if self.clashes.contains_key(&id) {
+            return vec![];
+        }
+        let votes = self.waiting.remove(&id).unwrap_or_default();
+        self.clashes.insert(id, ClashEntry { proposal: p, stamp: stamp.clone(), votes, status: Status::Pending });
+        let approved = self.recount_clash(&id);
+        vec![if approved { Event::ClashApproved(id) } else { Event::ClashProposed(id) }]
+    }
+
     pub fn add_host_list(&mut self, stamp: &Stamp, l: HostList) -> Vec<Event> {
         if !hosts::valid_list(&l) {
             tracing::warn!(from = %l.proposed_by, "ignored a host list with a bad signature");
@@ -220,6 +274,14 @@ impl Registry {
                 out.push(Event::Withdrawn(id));
             }
         }
+        // A block put back stays put back, so only new approvals matter here.
+        let ids: Vec<Hash> = self.clashes.keys().copied().collect();
+        for id in ids {
+            let was = matches!(self.clashes[&id].status, Status::Approved(_));
+            if !was && self.recount_clash(&id) {
+                out.push(Event::ClashApproved(id));
+            }
+        }
         out
     }
 
@@ -236,6 +298,15 @@ impl Registry {
             let mut out = vec![Event::HostVoted(id)];
             out.extend(self.recount_hosts());
             return out;
+        }
+        if let Some(e) = self.clashes.get_mut(&id) {
+            if e.votes.iter().any(|(s, _)| s == stamp) {
+                return vec![];
+            }
+            e.votes.push((stamp.clone(), v));
+            let was = matches!(e.status, Status::Approved(_));
+            let now = self.recount_clash(&id);
+            return vec![if now && !was { Event::ClashApproved(id) } else { Event::ClashVoted(id) }];
         }
         match self.entries.get_mut(&id) {
             Some(e) => {
@@ -256,48 +327,35 @@ impl Registry {
 
     /// Work out a proposal's status from all its votes. True if it is approved.
     fn recount(&mut self, id: &Hash) -> bool {
-        let book = &self.book;
         let e = self.entries.get_mut(id).unwrap();
-        let mut sorted = e.votes.clone();
+        e.status = count(&self.book, &e.votes, e.proposal.expires_at, MIN_PLAYERS);
+        matches!(e.status, Status::Approved(_))
+    }
+
+    fn recount_clash(&mut self, id: &Hash) -> bool {
+        let e = self.clashes.get_mut(id).unwrap();
+        // Once approved it stays: the block may have been put back already.
+        if matches!(e.status, Status::Approved(_)) {
+            return true;
+        }
+        e.status = count(&self.book, &e.votes, e.proposal.expires_at, 1);
+        matches!(e.status, Status::Approved(_))
+    }
+
+    /// Yes and no votes that count now, and the distinct players behind the yes votes.
+    pub fn clash_tally(&self, id: &Hash) -> (usize, usize) {
+        let e = &self.clashes[id];
+        let hosts = self.book.current_keys();
+        let mut sorted: Vec<&(Stamp, Vote)> = e.votes.iter().filter(|(s, _)| s.time_ms <= e.proposal.expires_at).collect();
         sorted.sort_by(|a, b| hlc::cmp(&a.0, &b.0));
-        // Replay in stamp order: approved at the first vote after which the rule held, counting
-        // only the votes of homes that were hosts at that moment.
-        let mut latest: HashMap<Vec<u8>, &Vote> = HashMap::new();
-        let mut approved = None;
-        for (s, v) in &sorted {
-            if s.time_ms > e.proposal.expires_at {
-                break;
-            }
-            let hosts_then = book.hosts_at(s);
-            if !hosts_then.contains(&v.host_key) {
-                continue;
-            }
-            latest.insert(v.host_key.clone(), v);
-            let majority = hosts_then.len() / 2 + 1;
-            let yes: Vec<&&Vote> = latest.iter().filter(|(k, v)| v.approve && hosts_then.contains(*k)).map(|(_, v)| v).collect();
-            let players: HashSet<&[u8]> = yes.iter().map(|v| v.player_uuid.as_slice()).collect();
-            if yes.len() >= majority && players.len() >= MIN_PLAYERS {
-                approved = Some(s.clone());
-                break;
+        let mut latest: BTreeMap<&[u8], bool> = BTreeMap::new();
+        for (_, v) in sorted {
+            if hosts.contains(&v.host_key) {
+                latest.insert(v.host_key.as_slice(), v.approve);
             }
         }
-        let hosts = book.current_keys();
-        let majority = book.majority();
-        e.status = match approved {
-            Some(s) => Status::Approved(s),
-            None => {
-                let no = latest.iter().filter(|(k, v)| !v.approve && hosts.contains(*k)).count();
-                let hosts = hosts.len();
-                if hosts - no < majority {
-                    Status::Rejected
-                } else if crate::hlc::wall_ms() > e.proposal.expires_at {
-                    Status::Expired
-                } else {
-                    Status::Pending
-                }
-            }
-        };
-        matches!(e.status, Status::Approved(_))
+        let yes = latest.values().filter(|a| **a).count();
+        (yes, latest.len() - yes)
     }
 
     /// Find a plugin proposal by the start of its id (hex).
@@ -305,6 +363,7 @@ impl Registry {
         match self.find_any(prefix)? {
             (Kind::Plugin, h) => Ok(h),
             (Kind::Hosts, _) => Err(format!("{prefix} is a host list proposal, not a plugin.")),
+            (Kind::Clash, _) => Err(format!("{prefix} is a clash proposal, not a plugin.")),
         }
     }
 
@@ -313,6 +372,7 @@ impl Registry {
         let prefix = prefix.to_lowercase();
         let mut hits: Vec<(Kind, Hash)> = self.entries.keys().filter(|k| hex(&k[..]).starts_with(&prefix)).map(|h| (Kind::Plugin, *h)).collect();
         hits.extend(self.book.find(&prefix).into_iter().map(|h| (Kind::Hosts, h)));
+        hits.extend(self.clashes.keys().filter(|k| hex(&k[..]).starts_with(&prefix)).map(|h| (Kind::Clash, *h)));
         if prefix.is_empty() {
             return Err("Give the proposal's id.".into());
         }
@@ -368,6 +428,41 @@ impl Registry {
         self.entries.values().any(|e| {
             !e.proposal.no_share && (e.proposal.jar_sha256 == h[..] || e.proposal.config_sha256 == h[..])
         })
+    }
+}
+
+/// A proposal's status from its votes: replayed in stamp order, approved at the first vote after
+/// which more than half of the hosts of that moment had voted yes (their latest votes), cast by at
+/// least `min_players` different opped players, before it expired.
+fn count(book: &HostBook, votes: &[(Stamp, Vote)], expires_at: i64, min_players: usize) -> Status {
+    let mut sorted = votes.to_vec();
+    sorted.sort_by(|a, b| hlc::cmp(&a.0, &b.0));
+    let mut latest: HashMap<Vec<u8>, &Vote> = HashMap::new();
+    for (s, v) in &sorted {
+        if s.time_ms > expires_at {
+            break;
+        }
+        let hosts_then = book.hosts_at(s);
+        if !hosts_then.contains(&v.host_key) {
+            continue;
+        }
+        latest.insert(v.host_key.clone(), v);
+        let majority = hosts_then.len() / 2 + 1;
+        let yes: Vec<&&Vote> = latest.iter().filter(|(k, v)| v.approve && hosts_then.contains(*k)).map(|(_, v)| v).collect();
+        let players: HashSet<&[u8]> = yes.iter().map(|v| v.player_uuid.as_slice()).collect();
+        if yes.len() >= majority && players.len() >= min_players {
+            return Status::Approved(s.clone());
+        }
+    }
+    let hosts = book.current_keys();
+    let majority = book.majority();
+    let no = latest.iter().filter(|(k, v)| !v.approve && hosts.contains(*k)).count();
+    if hosts.len() - no < majority {
+        Status::Rejected
+    } else if crate::hlc::wall_ms() > expires_at {
+        Status::Expired
+    } else {
+        Status::Pending
     }
 }
 
@@ -482,6 +577,43 @@ mod tests {
         assert_eq!(fresh.book.version(), 2);
         assert_eq!(fresh.entries[&pid].status, Status::Approved(st(t0 + 2, "h1")));
         assert_eq!(fresh.entries[&qid].status, Status::Pending);
+    }
+
+    #[test]
+    fn clash_votes_need_a_majority_of_hosts_only() {
+        let t0 = now();
+        let Setup { keys, mut reg } = setup(3);
+        let mut p = ClashProposal {
+            dimension: "minecraft:overworld".into(), x: 1, y: 2, z: 3,
+            restore_state: "minecraft:stone".into(), standing_state: "minecraft:dirt".into(),
+            standing: Some(st(t0 - 1, "h1")), proposed_by: "h0".into(), expires_at: t0 + EXPIRY_MS,
+            ..Default::default()
+        };
+        sign_clash(&keys[0], &mut p);
+        let id = clash_subject(&p);
+        // Late votes wait for the proposal.
+        assert!(reg.add_vote(&st(t0 + 2, "h1"), vote(&keys[1], &id, true, 7)).is_empty());
+        assert_eq!(reg.add_clash(&st(t0, "h0"), p.clone()), vec![Event::ClashProposed(id)]);
+        assert_eq!(reg.clash_tally(&id), (1, 0));
+        // A second host, the same player: a majority of 3, approved (one player is enough here).
+        assert_eq!(reg.add_vote(&st(t0 + 3, "h0"), vote(&keys[0], &id, true, 7)), vec![Event::ClashApproved(id)]);
+        // It stays approved.
+        reg.add_vote(&st(t0 + 4, "h1"), vote(&keys[1], &id, false, 7));
+        assert!(matches!(reg.clashes[&id].status, Status::Approved(_)));
+        assert_eq!(reg.find_any(&hex(&id[..2])).unwrap(), (Kind::Clash, id));
+        // An altered proposal does not count.
+        let mut bad = p.clone();
+        bad.restore_state = "minecraft:tnt".into();
+        assert!(reg.add_clash(&st(t0 + 5, "h0"), bad).is_empty());
+        // Two hosts saying no out of three: rejected.
+        let mut q = p.clone();
+        q.x = 9;
+        sign_clash(&keys[0], &mut q);
+        let qid = clash_subject(&q);
+        reg.add_clash(&st(t0 + 6, "h0"), q);
+        reg.add_vote(&st(t0 + 7, "h1"), vote(&keys[1], &qid, false, 7));
+        reg.add_vote(&st(t0 + 8, "h2"), vote(&keys[2], &qid, false, 8));
+        assert_eq!(reg.clashes[&qid].status, Status::Rejected);
     }
 
     #[test]

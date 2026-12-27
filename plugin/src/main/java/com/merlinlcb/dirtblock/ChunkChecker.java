@@ -64,9 +64,33 @@ final class ChunkChecker {
     record Held(int index, ByteString items, Stamp stamp, String seen) {}
     long containersMended;
 
+    // ---- nightly sweep -------------------------------------------------------------------
+    /** Every chunk changed here since the last sweep, saved across restarts. */
+    private final Set<String> nightly = new LinkedHashSet<>();
+    /** Chunks still to check in the sweep under way. */
+    private final ArrayDeque<String> sweep = new ArrayDeque<>();
+    private final Path nightlyFile;
+    private final java.time.LocalTime nightlyAt;
+    private final int nightlyPerTick;
+    private java.time.LocalDate lastSweep;
+    private boolean nightlyDirty;
+    private int sweepTotal, sweepLoading;
+    private long sweepStarted;
+
     ChunkChecker(DirtblockPlugin plugin, Path dir) {
         this.plugin = plugin;
         this.logFile = dir.resolve("repairs.log");
+        this.nightlyFile = dir.resolve("nightly-chunks.txt");
+        java.time.LocalTime at;
+        try {
+            at = java.time.LocalTime.parse(plugin.getConfig().getString("nightly-check-at", "04:00"));
+        } catch (java.time.format.DateTimeParseException e) {
+            plugin.getLogger().warning("nightly-check-at is not a time like 04:00; using 04:00");
+            at = java.time.LocalTime.of(4, 0);
+        }
+        this.nightlyAt = at;
+        this.nightlyPerTick = Math.max(1, plugin.getConfig().getInt("nightly-checks-per-second", 4) / 2);
+        loadNightly();
         this.radius = plugin.getConfig().getInt("check-radius", 3);
         this.settleMs = plugin.getConfig().getLong("check-after-change-ms", 3000);
         this.ignored = new java.util.HashSet<>(plugin.getConfig().getStringList("check-ignore-properties"));
@@ -77,6 +101,7 @@ final class ChunkChecker {
         ChunkKey k = new ChunkKey(b.getWorld(), b.getX() >> 4, b.getZ() >> 4);
         dirty.remove(k);
         dirty.put(k, System.currentTimeMillis());
+        note(k);
     }
 
     /** A container here changed: check its chunk once the change has settled at every home. */
@@ -84,11 +109,98 @@ final class ChunkChecker {
         ChunkKey k = new ChunkKey(b.getWorld(), b.getX() >> 4, b.getZ() >> 4);
         dirty.remove(k);
         dirty.put(k, System.currentTimeMillis() + CONTAINER_SETTLE_MS + 1000 - settleMs);
+        note(k);
+    }
+
+    private void note(ChunkKey k) {
+        if (nightly.add(k.world.getName() + " " + k.x + " " + k.z)) nightlyDirty = true;
+    }
+
+    /** Start the nightly sweep now (also what the timer does). */
+    String startSweep() {
+        if (!sweep.isEmpty()) return "A sweep is already under way: " + sweep.size() + " of " + sweepTotal + " chunks left.";
+        sweep.addAll(nightly);
+        nightly.clear();
+        nightlyDirty = true;
+        lastSweep = java.time.LocalDate.now();
+        sweepTotal = sweep.size();
+        sweepStarted = System.currentTimeMillis();
+        saveNightly();
+        String msg = "Nightly check: comparing " + sweepTotal + " chunks changed here with the other homes.";
+        plugin.getLogger().info(msg);
+        return msg;
+    }
+
+    private void nightlyTick() {
+        if (sweep.isEmpty() && lastSweep != null && !lastSweep.isBefore(java.time.LocalDate.now())) return;
+        if (sweep.isEmpty()) {
+            java.time.LocalDateTime now = java.time.LocalDateTime.now();
+            if (now.toLocalTime().isBefore(nightlyAt)) return;
+            // First start ever: wait for tonight rather than sweeping at once.
+            if (lastSweep == null) { lastSweep = now.toLocalDate(); nightlyDirty = true; return; }
+            if (nightly.isEmpty()) { lastSweep = now.toLocalDate(); nightlyDirty = true; return; }
+            startSweep();
+        }
+        // A few chunks a tick, loaded off the main thread; never more than a handful loading at once.
+        for (int i = 0; i < nightlyPerTick && !sweep.isEmpty() && sweepLoading < 8; i++) {
+            String[] f = sweep.poll().split(" ");
+            World w = Bukkit.getWorld(f[0]);
+            if (w == null) continue;
+            int x = Integer.parseInt(f[1]), z = Integer.parseInt(f[2]);
+            ChunkKey k = new ChunkKey(w, x, z);
+            if (w.isChunkLoaded(x, z)) { sendCheck(k); continue; }
+            sweepLoading++;
+            w.getChunkAtAsync(x, z, false).whenComplete((c, err) -> {
+                sweepLoading--;
+                if (c != null) sendCheck(k);
+            });
+        }
+        if (sweep.isEmpty()) {
+            String msg = "Nightly check done: " + sweepTotal + " chunks compared in "
+                    + (System.currentTimeMillis() - sweepStarted) / 1000 + " s.";
+            plugin.getLogger().info(msg);
+            recent.addLast(msg);
+            while (recent.size() > 10) recent.removeFirst();
+            saveNightly();
+        }
+    }
+
+    private void loadNightly() {
+        try {
+            if (!Files.exists(nightlyFile)) return;
+            for (String line : Files.readAllLines(nightlyFile, StandardCharsets.UTF_8)) {
+                if (line.startsWith("# last ")) lastSweep = java.time.LocalDate.parse(line.substring(7).trim());
+                else if (!line.isBlank() && !line.startsWith("#")) nightly.add(line.trim());
+            }
+        } catch (IOException | RuntimeException e) {
+            plugin.getLogger().warning("Could not read " + nightlyFile + ": " + e);
+        }
+    }
+
+    /** Saves the chunks still to check: those changed since the sweep and those the sweep has not reached. */
+    void saveNightly() {
+        if (!nightlyDirty && sweep.isEmpty()) return;
+        List<String> lines = new ArrayList<>();
+        lines.add("# Chunks changed here, compared with the other homes at nightly-check-at.");
+        if (lastSweep != null) lines.add("# last " + lastSweep);
+        lines.addAll(sweep);
+        lines.addAll(nightly);
+        try {
+            Path tmp = nightlyFile.resolveSibling(nightlyFile.getFileName() + ".tmp");
+            Files.write(tmp, lines, StandardCharsets.UTF_8);
+            Files.move(tmp, nightlyFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            nightlyDirty = false;
+        } catch (IOException e) {
+            plugin.getLogger().warning("Could not save " + nightlyFile + ": " + e);
+        }
     }
 
     /** Called every few ticks: send one check. */
     void tick() {
         if (!plugin.link().connected() || plugin.hlc().homeId().isEmpty()) return;
+        if (Bukkit.getCurrentTick() % 1200 == 5 && nightlyDirty) saveNightly();
+        nightlyTick();
         ChunkKey next = null;
         long now = System.currentTimeMillis();
         var it = dirty.entrySet().iterator();
@@ -390,8 +502,15 @@ final class ChunkChecker {
         List<String> out = new ArrayList<>();
         out.add("Chunk checks sent: " + checksSent + ", sections that differed: " + sectionsDiffered
                 + ", blocks mended here: " + blocksMended + ", containers mended here: " + containersMended);
+        out.add(nightlyStatus());
         out.addAll(recent);
         return out;
+    }
+
+    String nightlyStatus() {
+        return sweep.isEmpty()
+                ? "Nightly check at " + nightlyAt + ": " + nightly.size() + " chunks noted" + (lastSweep == null ? "" : ", last ran " + lastSweep)
+                : "Nightly check under way: " + sweep.size() + " of " + sweepTotal + " chunks left";
     }
 
     // ---- hashing and encoding (off the main thread) --------------------------------------

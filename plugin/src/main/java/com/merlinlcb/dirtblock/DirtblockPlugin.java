@@ -52,6 +52,10 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     SyncLink link() { return link; }
     RemotePlayers remote() { return remote; }
     Maintenance maintenance() { return maintenance; }
+    Clashes clashes() {
+        return clashes;
+    }
+
     Protect protect() { return protect; }
     Hlc hlc() { return hlc; }
     BlockStamps stamps() { return stamps; }
@@ -127,6 +131,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
 
     @Override
     public void onDisable() {
+        if (checker != null) checker.saveNightly();
         if (link != null) {
             if (containers != null) containers.flush();
             if (saves != null) {
@@ -281,6 +286,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 sender.sendMessage(combat.status());
                 sender.sendMessage(machines.status());
                 protect.status().forEach(sender::sendMessage);
+                sender.sendMessage(checker.nightlyStatus());
             }
             // Test helpers: act as if a player had placed a block or chatted.
             case "setblock" -> {
@@ -327,7 +333,16 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                     sender.sendMessage("Usage: /dirtblock restore <clash number> kept|lost");
                     return true;
                 }
-                sender.sendMessage(clashes.restore(Integer.parseInt(args[1]), args[2].equals("lost")));
+                int cid;
+                try {
+                    cid = Integer.parseInt(args[1]);
+                } catch (NumberFormatException e) {
+                    sender.sendMessage("Usage: /dirtblock restore <clash number> kept|lost");
+                    return true;
+                }
+                // Both sides of a long split: the hosts vote on putting the losing version back.
+                if (args[2].equals("lost") && clashes.proposal(cid) != null) return votes.command(sender, "clash", args);
+                sender.sendMessage(clashes.restore(cid, args[2].equals("lost")));
             }
             case "check" -> {
                 if (sender instanceof Player p) {
@@ -339,6 +354,19 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                             Integer.parseInt(args[1]), Integer.parseInt(args[2])), true);
                     sender.sendMessage("Checking chunk " + args[1] + "," + args[2] + " with the other homes.");
                 }
+                checker.status().forEach(sender::sendMessage);
+            }
+            // Test only: testpresence <uuid> <name> on|off, as if that player had joined or left here.
+            case "testpresence" -> {
+                if (args.length < 4 || sender instanceof Player) return false;
+                UUID u = Ids.parse(args[1]);
+                if (u == null) return false;
+                link.send(Envelope.newBuilder().setPresence(com.merlinlcb.dirtblock.proto.PlayerPresence.newBuilder()
+                        .setPlayerId(Ids.bytes(u)).setName(args[2]).setOnline(args[3].equalsIgnoreCase("on"))).build(), true);
+                sender.sendMessage("Sent presence " + args[3] + " for " + args[2]);
+            }
+            case "nightly" -> {
+                sender.sendMessage(checker.startSweep());
                 checker.status().forEach(sender::sendMessage);
             }
             case "dupes" -> dupes.status(args.length > 1 ? Integer.parseInt(args[1]) : 10).forEach(sender::sendMessage);
