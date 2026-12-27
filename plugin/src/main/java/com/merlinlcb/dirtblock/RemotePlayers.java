@@ -21,7 +21,9 @@ import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.ItemStack;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.TreeMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -30,6 +32,7 @@ import java.util.UUID;
 /**
  * Players at other homes, shown here as Mannequins. They are never saved to the world
  * (setPersistent(false)) and carry a scoreboard tag so a crash can't leave one behind.
+ * They are also entries in the tab list (TabList), and named in its footer.
  */
 final class RemotePlayers implements Listener {
     static final String TAG = "dirtblock-remote";
@@ -42,6 +45,33 @@ final class RemotePlayers implements Listener {
     /** Where each remote player is, shown here or not: the home of the nearest player runs each area. */
     record Spot(String home, World world, double x, double y, double z) {}
     private final Map<UUID, Spot> spots = new HashMap<>();
+    private final TabList tab;
+    /** The last pose of each remote player, to show them when their chunk loads here later. */
+    private final Map<UUID, PlayerPose> lastPose = new HashMap<>();
+
+    RemotePlayers(java.util.logging.Logger log) {
+        tab = new TabList(log);
+    }
+
+    private static TabList.Entry entry(UUID id, Info i) {
+        return new TabList.Entry(id, i.name, Component.text(i.name)
+                .append(Component.text(" (" + i.home + ")", NamedTextColor.GRAY)), i.skinValue, i.skinSignature);
+    }
+
+    private List<TabList.Entry> entries() {
+        List<TabList.Entry> out = new ArrayList<>();
+        info.forEach((id, i) -> out.add(entry(id, i)));
+        return out;
+    }
+
+    private void untab(java.util.Collection<UUID> ids) {
+        tab.remove(new ArrayList<>(Bukkit.getOnlinePlayers()), ids);
+    }
+
+    /** Test helper: the tab-list packets for everyone at other homes, built and encoded. */
+    String tabTest() {
+        return tab.selfTest(entries());
+    }
 
     java.util.Collection<Spot> spots() { return spots.values(); }
 
@@ -98,9 +128,31 @@ final class RemotePlayers implements Listener {
         });
     }
 
+    /**
+     * Someone here came near a remote player who is standing still (no new poses): show them where
+     * they last were, without waiting for them to move.
+     */
+    @EventHandler
+    public void onChunkLoad(org.bukkit.event.world.ChunkLoadEvent e) {
+        if (lastPose.isEmpty()) return;
+        int cx = e.getChunk().getX(), cz = e.getChunk().getZ();
+        World w = e.getWorld();
+        for (Map.Entry<UUID, Spot> s : spots.entrySet()) {
+            Spot sp = s.getValue();
+            if (sp.world() != w || ((int) Math.floor(sp.x()) >> 4) != cx || ((int) Math.floor(sp.z()) >> 4) != cz) continue;
+            if (mannequin(s.getKey()) != null) continue;
+            PlayerPose p = lastPose.get(s.getKey());
+            // Not now: spawning an entity while the chunk is still being loaded is not allowed.
+            if (p != null) Bukkit.getScheduler().runTask(Bukkit.getPluginManager().getPlugin("Dirtblock"), () -> {
+                if (lastPose.get(s.getKey()) == p && mannequin(s.getKey()) == null) pose(p);
+            });
+        }
+    }
+
     @EventHandler
     public void onJoin(PlayerJoinEvent e) {
         showFooter(e.getPlayer());
+        tab.add(List.of(e.getPlayer()), entries());
     }
 
     /** The tab list's footer names who is playing at the other homes. */
@@ -141,15 +193,22 @@ final class RemotePlayers implements Listener {
         UUID id = Ids.uuid(p.getPlayerId());
         if (id == null) return;
         if (!p.getOnline()) {
-            if (info.remove(id) != null) refreshFooters();
+            if (info.remove(id) != null) {
+                refreshFooters();
+                untab(List.of(id));
+            }
             spots.remove(id);
+            lastPose.remove(id);
             despawn(id);
             return;
         }
         if (Bukkit.getPlayer(id) != null) return; // The same account is playing here.
         Info next = new Info(p.getName(), p.getHomeId(), p.getSkinValue(), p.getSkinSignature());
         Info prev = info.put(id, next);
-        if (!next.equals(prev)) refreshFooters();
+        if (!next.equals(prev)) {
+            refreshFooters();
+            tab.add(new ArrayList<>(Bukkit.getOnlinePlayers()), List.of(entry(id, next)));
+        }
         Mannequin m = shown.get(id);
         if (m != null && !next.equals(prev)) dress(m, id, next);
     }
@@ -163,6 +222,7 @@ final class RemotePlayers implements Listener {
         if (w == null) return;
         Location loc = new Location(w, p.getX(), p.getY(), p.getZ(), p.getHeadYaw(), p.getPitch());
         spots.put(id, new Spot(i.home, w, p.getX(), p.getY(), p.getZ()));
+        lastPose.put(id, p);
         Mannequin m = shown.get(id);
         if (!w.isChunkLoaded(loc.getBlockX() >> 4, loc.getBlockZ() >> 4)) {
             // Nobody here can see that spot; don't load chunks just to show them.
@@ -218,31 +278,41 @@ final class RemotePlayers implements Listener {
 
     /** A home left: remove everyone who was playing there. */
     void homeGone(String home) {
+        List<UUID> gone = new ArrayList<>();
         Iterator<Map.Entry<UUID, Info>> it = info.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<UUID, Info> e = it.next();
             if (e.getValue().home.equals(home)) {
                 despawn(e.getKey());
                 spots.remove(e.getKey());
+                lastPose.remove(e.getKey());
+                gone.add(e.getKey());
                 it.remove();
             }
         }
         refreshFooters();
+        untab(gone);
     }
 
     /** The sync link dropped: we no longer know who is where. */
     void clear() {
         for (UUID id : shown.keySet().toArray(UUID[]::new)) despawn(id);
         boolean had = !info.isEmpty();
+        untab(new ArrayList<>(info.keySet()));
         info.clear();
         spots.clear();
+        lastPose.clear();
         if (had) refreshFooters();
     }
 
     /** A local player joined with the same account as a remote one. */
     void localJoined(UUID id) {
-        if (info.remove(id) != null) refreshFooters();
+        if (info.remove(id) != null) {
+            refreshFooters();
+            untab(List.of(id));
+        }
         spots.remove(id);
+        lastPose.remove(id);
         despawn(id);
     }
 
