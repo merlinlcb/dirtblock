@@ -1,0 +1,134 @@
+DIRTBLOCK: JOIN OUR SHARED MINECRAFT WORLD
+==========================================
+
+Dirtblock lets several homes share one Minecraft world. Each home runs its own server, and
+your household plays on yours, so it feels local and stays up even when the internet is down.
+Whatever anyone builds shows up at every other home.
+
+Setup takes about 20 minutes. You need a Windows or Linux computer that can stay on while
+people play.
+
+
+WHAT'S IN THIS ZIP
+------------------
+  plugins/dirtblock-0.1.0.jar   The Minecraft server plugin
+  dirtblock-sync.exe            The program that talks to the other homes (Windows)
+  dirtblock-sync                The same program for Linux
+  dirtblock-sync.toml           Settings: you add your home's name here
+  start-windows.bat             Starts everything on Windows
+  start-linux.sh                Starts everything on Linux
+  HOW-TO-SET-UP.txt             This file
+
+
+STEP 1: INSTALL JAVA 25
+-----------------------
+Download and install "Temurin 25" from https://adoptium.net
+(On Linux you can use your package manager instead. It must be Java 25 or newer.)
+
+
+STEP 2: MAKE A SERVER FOLDER
+----------------------------
+1. Unzip this zip. You get a folder called "dirtblock-home": that is your server folder.
+   Put it anywhere you like (you can rename it).
+2. (Nothing to do here: the plugin is already in its "plugins" folder.)
+3. Go to https://papermc.io/downloads/paper and download Paper for Minecraft 26.3.
+4. Put the downloaded file in the dirtblock-home folder and rename it to:  paper.jar
+
+
+STEP 3: NAME YOUR HOME
+----------------------
+Open dirtblock-sync.toml in a text editor (Notepad is fine) and fill in home_id, like this:
+
+    home_id = "smiths"
+
+This is the name everyone sees next to your players, as "alex @ smiths".
+  - Use letters, numbers, - and _ only. No spaces. Up to 20 characters.
+  - It must be different from every other home's name.
+  - It can't be changed after you join, so pick carefully.
+
+Leave the rest of the file as it is.
+
+
+STEP 4: FIRST START
+-------------------
+Windows: double-click start-windows.bat
+Linux:   open a terminal in the folder and run  ./start-linux.sh
+
+The first time, the server stops right away and asks you to accept the Minecraft EULA:
+  1. Open eula.txt in the folder and change  eula=false  to  eula=true
+  2. Start it again the same way.
+
+On Windows a second window opens called "Dirtblock sync". Leave it open: it is the part
+that talks to the other homes. If it shows an error about home_id, go back to step 3.
+
+When the server window says  Done  the server is running.
+
+
+STEP 5: JOIN THE WORLD
+----------------------
+1. Send me your home name (from step 3). I'll send you back a join code: a long line of
+   letters. It works once, for 24 hours.
+2. In the server window, type this and press Enter (no slash at the start):
+
+       dirtblock join PASTE-THE-CODE-HERE
+
+3. Wait. The other homes vote you in, which can take a few minutes if someone has to be
+   at their computer. Then you'll see:
+
+       Downloading a copy of the world ...
+
+4. When it has the copy, the server STOPS BY ITSELF. That is normal: it has to stop to
+   swap in the shared world.
+5. Start it again the same way as in step 4.
+6. You'll see  "The world copy is in place. This home now shares the world."  You're in!
+
+Your old world isn't deleted. It's kept in a folder named  dirtblock-replaced-<date>.
+
+
+STEP 6: PLAY
+------------
+In Minecraft, add a server:
+  - On the same computer:        localhost
+  - From another computer at home: this computer's local IP address (for example 192.168.1.20)
+
+Players from other homes show up in the player list as "name (home)".
+
+To give yourself admin rights on your own server, type this in the server window:
+
+    op YOUR-MINECRAFT-NAME
+
+You do NOT need to open or forward any ports for the homes to talk to each other.
+You only need port forwarding (TCP 25565) if people outside your house should play on
+YOUR server. Usually they just play on their own home's server instead.
+
+
+EVERYDAY USE
+------------
+- Start: the same start file every time. The sync program can keep running when the
+  Minecraft server is stopped; that's fine, and the start file won't start a second copy.
+- Stop the Minecraft server: type  stop  in the server window.
+- Stop everything (Windows): also close the "Dirtblock sync" window.
+- Stop everything (Linux): also run  kill $(cat dirtblock-sync.pid)  (in the server folder)
+- Backups: your server makes its own backup every night at 4:30 AM, in the "backups" folder.
+  It keeps the last 7.
+- Useful commands (in game as an op, with a /, or in the server window without one):
+    dirtblock status            Is this home connected, and who's playing elsewhere
+    dirtblock hosts             The homes in the world, and any open votes
+    dirtblock vote <id> yes     Vote on a new home or a new plugin (once you're in, you vote too)
+
+
+IF SOMETHING GOES WRONG
+-----------------------
+- "java is not recognized" / "java: command not found": Java isn't installed (step 1), or
+  you need to restart the computer after installing it.
+- The server stops after joining: that's expected, see step 5. Start it again.
+- The "Dirtblock sync" window shows an error, or start-linux.sh says it did not start:
+  usually home_id is empty or has a space or another symbol in it (step 3). Fix it, close
+  that window, and start again.
+- Things built at your home don't show up elsewhere: type  dirtblock status  in the server
+  window and send me what it says.
+- Please don't build in your own world BEFORE joining: those changes get shared with everyone
+  once you join.
+- Never share the "dirtblock-data" folder. It holds your home's secret key.
+
+Questions? Message me.

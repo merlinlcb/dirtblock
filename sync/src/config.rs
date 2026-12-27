@@ -101,8 +101,33 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)?;
         let cfg: Config = toml::from_str(&text)?;
-        anyhow::ensure!(!cfg.home_id.is_empty(), "home_id must be set");
+        check_home_id(&cfg.home_id)?;
         Ok(cfg)
+    }
+}
+
+/// A home's name is shown to players ("alice @ name") and is part of every change it makes, so it
+/// cannot change later. Letters, digits, - and _ only: other marks separate fields in the logs.
+pub fn check_home_id(id: &str) -> Result<()> {
+    anyhow::ensure!(!id.is_empty(), "home_id must be set");
+    anyhow::ensure!(id.chars().count() <= 20, "home_id {id:?} is too long (20 letters at most)");
+    anyhow::ensure!(
+        id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "home_id {id:?} may hold only letters, digits, - and _ (no spaces)"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod home_id_tests {
+    #[test]
+    fn names() {
+        for ok in ["idaho", "Merlins-House", "home_2"] {
+            assert!(super::check_home_id(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "two words", "a,b", "a=b", "x@y", "this-name-is-far-too-long"] {
+            assert!(super::check_home_id(bad).is_err(), "{bad}");
+        }
     }
 }
 

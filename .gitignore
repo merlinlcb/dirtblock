@@ -3,3 +3,4 @@ plugin/build/
 plugin/.gradle/
 .test/
 *.key
+dist/

@@ -1624,8 +1624,8 @@ impl Hub {
             };
         }
         let id = hello.home_id.trim();
-        if id.is_empty() || id.len() > 32 {
-            return Err("the joining home needs a home_id of up to 32 characters".into());
+        if let Err(e) = crate::config::check_home_id(id) {
+            return Err(format!("the joining home's name will not do: {e}"));
         }
         let taken = id == self.home_id
             || st.registry.book.current().hosts.iter().any(|h| h.home_id.eq_ignore_ascii_case(id))

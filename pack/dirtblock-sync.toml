@@ -1,0 +1,13 @@
+# Dirtblock settings for this home.
+
+# Your home's name. Players at the other homes see your players as "name @ <home_id>".
+# Pick something short like "smiths" or "lake-house": letters, digits, - and _ only,
+# no spaces, up to 20 characters, and different from every other home.
+# It CANNOT be changed after you join, so choose carefully.
+home_id = ""
+
+# Leave these as they are.
+data_dir = "dirtblock-data"   # Holds this home's secret key: never share this folder
+local_port = 25580
+peers = []
+game_dir = "."
