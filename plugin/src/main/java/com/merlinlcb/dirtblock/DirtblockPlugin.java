@@ -39,6 +39,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private Backups backups;
     private Rollback rollback;
     private SharedSigns signs;
+    private SharedTiles tiles;
     private Maintenance maintenance;
     private Protect protect;
     private SharedContainers containers;
@@ -116,6 +117,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         getServer().getPluginManager().registerEvents(remote, this);
         signs = new SharedSigns(this);
         getServer().getPluginManager().registerEvents(signs, this);
+        tiles = new SharedTiles(this);
+        getServer().getPluginManager().registerEvents(tiles, this);
         getServer().getPluginManager().registerEvents(world, this);
         getServer().getPluginManager().registerEvents(stamps, this);
         getServer().getPluginManager().registerEvents(clashes, this);
@@ -349,7 +352,28 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 Block b = w.getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
                 watcher.touch(b, null);
                 b.setBlockData(Bukkit.createBlockData(args[4]), true);
+                // Optional SNBT after the state: the block's data, sent with it next tick.
+                if (args.length > 5 && !TileData.write(b, String.join(" ", java.util.Arrays.copyOfRange(args, 5, args.length))))
+                    sender.sendMessage("Could not write data at " + b.getX() + " " + b.getY() + " " + b.getZ());
                 sender.sendMessage("Set " + b.getX() + " " + b.getY() + " " + b.getZ() + " to " + args[4]);
+            }
+            // Test helpers: change a block's data as a player would (then share it), and read it.
+            case "tiledata" -> {
+                if (args.length < 5) return false;
+                World w = sender instanceof Player p ? p.getWorld() : Bukkit.getWorlds().getFirst();
+                Block b = w.getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
+                if (!TileData.write(b, String.join(" ", java.util.Arrays.copyOfRange(args, 4, args.length)))) {
+                    sender.sendMessage("Could not write data at " + b.getX() + " " + b.getY() + " " + b.getZ());
+                    return true;
+                }
+                tiles.send(b, null);
+                sender.sendMessage("Data " + b.getX() + " " + b.getY() + " " + b.getZ() + " changed");
+            }
+            case "getdata" -> {
+                if (args.length < 4) return false;
+                World w = sender instanceof Player p ? p.getWorld() : Bukkit.getWorlds().getFirst();
+                Block b = w.getBlockAt(Integer.parseInt(args[1]), Integer.parseInt(args[2]), Integer.parseInt(args[3]));
+                sender.sendMessage("Data " + b.getX() + " " + b.getY() + " " + b.getZ() + " = " + TileData.steady(b));
             }
             // Test helper: change a block here without telling anyone, as a missed change would.
             // "stamped" also gives it a fresh stamp, as if the change had been made and then lost.

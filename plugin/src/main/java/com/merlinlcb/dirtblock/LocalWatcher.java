@@ -367,6 +367,8 @@ final class LocalWatcher implements Listener {
             if (held != null && !held.isEmpty()) {
                 bc.setBlockEntity(com.google.protobuf.ByteString.copyFrom(ItemStack.serializeItemsAsBytes(held.getContents())));
             }
+            String data = TileData.read(b);
+            if (data != null) bc.setBlockData(data);
             // Stamped here, so the block knows its stamp now: a late, older change will not undo it.
             com.merlinlcb.dirtblock.proto.Stamp stamp = plugin.hlc().now();
             plugin.stamps().put(b, new BlockStamps.Rec(stamp, wasPlaced ? who : null, broke));

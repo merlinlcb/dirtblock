@@ -208,6 +208,13 @@ chest at two homes both get their way.
 `returned`, `dropped`, `lost`), count, item, where, who, and what happened. `/dirtblock dupes`
 shows the latest.
 
+**Block data.** Banner patterns, skull owners, spawner settings, beacon effects, lectern pages,
+bees, campfire food, and the names and locks of containers travel with the block when it is
+placed, and on their own when a player changes them (right-click, or closing the block's
+screen). Container items and sign text are not part of it: they have their own changes. The
+data is read and written through the server's own block-entity state (by reflection), so a new
+Paper version may need a look; if it fails, only the block itself is shared and a warning is logged.
+
 **Signs.** A sign's words, colour, glow and wax, on both sides, are shared the tick after a player
 writes on it or uses dye, glow ink, an ink sac or honeycomb on it. The whole sign is sent each
 time; the newest stamp wins (each sign keeps the stamp of its text, so this holds across restarts),
@@ -388,8 +395,7 @@ Players registered to the area's home are let through as usual, even while their
   [docs/compaction.md](docs/compaction.md)).
 - A rollback puts back blocks only (not chest contents, sign text or mobs), and skips chunks
   saved in the rare over-size `.mcc` files.
-- Block contents other than items and sign text, such as banner patterns, skull owners and
-  spawner settings. Fluids still flow at every home (chunk checks compare water and lava
+- Fluids still flow at every home (chunk checks compare water and lava
   sources only, not flowing fluid), and
   redstone wiring, repeaters, observers and doors compute at every home (pistons and dispensers
   run only at the chunk's runner).

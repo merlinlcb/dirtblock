@@ -114,6 +114,8 @@ final class Clashes implements Listener {
                     plugin.containers().stamps().put(b, new BlockStamps.Rec(rs, null, List.of()));
                 }
             }
+            if (!bc.getBlockData().isEmpty() && !TileData.write(b, bc.getBlockData()))
+                plugin.getLogger().warning("Could not write block data at " + b.getX() + " " + b.getY() + " " + b.getZ());
             if (plugin.debug) plugin.getLogger().info("applied " + b.getX() + " " + b.getY() + " " + b.getZ() + " " + bc.getNewState());
         } else {
             // Older than what is here: it does not apply.

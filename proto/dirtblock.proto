@@ -43,6 +43,7 @@ message BlockChange {
   string old_state = 5; string new_state = 6; bytes block_entity = 7;
   repeated bytes drops = 8;   // Drop ids of what breaking it dropped: if two homes broke it, one set goes
   bool placed = 9;            // The player placed this block (not a neighbour changing shape)
+  string block_data = 10;     // The block's extra data as SNBT (banner patterns, skull, spawner...); no container items
 }
 // The whole of a sign after a player wrote on it, dyed it, made it glow or waxed it. The newest
 // stamp wins; a sign that is gone by the time it arrives is left alone.
