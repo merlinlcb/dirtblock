@@ -60,7 +60,13 @@ final class Applied {
     }
 
     private void load() {
-        if (!Files.exists(file)) return;
+        if (!Files.exists(file)) {
+            // No save recorded yet (a new world, or the file was deleted): none of this home's own
+            // changes are known to be in the world, so all of them are made again after a crash
+            // (each container and block skips what it holds already).
+            ownAfter = com.merlinlcb.dirtblock.proto.Stamp.newBuilder().setTimeMs(0).setCounter(0).build();
+            return;
+        }
         Properties p = new Properties();
         try (Reader r = Files.newBufferedReader(file)) {
             p.load(r);

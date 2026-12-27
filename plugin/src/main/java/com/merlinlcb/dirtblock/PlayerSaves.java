@@ -117,6 +117,63 @@ final class PlayerSaves implements Listener {
         sent++;
     }
 
+    /**
+     * Take up to n of this kind out of an offline player's newest save, as a new save that every home
+     * gets, so they find it gone wherever they next join. Returns how many were found.
+     */
+    int takeFromSave(UUID id, ItemStack kind, int n) {
+        Change cur = load(id);
+        if (cur == null || cur.getPlayer().getInventory().isEmpty()) return 0;
+        ItemStack[] inv;
+        try {
+            inv = ItemStack.deserializeItemsFromBytes(cur.getPlayer().getInventory().toByteArray());
+        } catch (RuntimeException e) {
+            return 0;
+        }
+        int got = 0;
+        for (int i = 0; i < inv.length && got < n; i++) {
+            ItemStack s = inv[i];
+            if (s == null || s.isEmpty() || !s.isSimilar(kind)) continue;
+            int k = Math.min(n - got, s.getAmount());
+            inv[i] = s.getAmount() == k ? null : s.asQuantity(s.getAmount() - k);
+            got += k;
+        }
+        if (got == 0) return 0;
+        PlayerSave s = cur.getPlayer().toBuilder().setInventory(ByteString.copyFrom(ItemStack.serializeItemsAsBytes(inv))).build();
+        Change c = Change.newBuilder().setStamp(plugin.hlc().now()).setPlayerId(Ids.bytes(id)).setPlayer(s).build();
+        plugin.link().send(Envelope.newBuilder().setChange(c).build(), false);
+        store(id, c);
+        sent++;
+        return got;
+    }
+
+    /** Test helper: put items in an offline player's save (making one if they have none). */
+    void giveToSave(UUID id, ItemStack stack) {
+        Change cur = load(id);
+        PlayerSave.Builder s = cur == null ? PlayerSave.newBuilder().setHealth(20).setFood(20) : cur.getPlayer().toBuilder();
+        ItemStack[] inv = s.getInventory().isEmpty() ? new ItemStack[41] : ItemStack.deserializeItemsFromBytes(s.getInventory().toByteArray());
+        for (int i = 0; i < inv.length; i++) {
+            if (inv[i] == null || inv[i].isEmpty()) {
+                inv[i] = stack;
+                break;
+            }
+        }
+        s.setInventory(ByteString.copyFrom(ItemStack.serializeItemsAsBytes(inv)));
+        Change c = Change.newBuilder().setStamp(plugin.hlc().now()).setPlayerId(Ids.bytes(id)).setPlayer(s).build();
+        plugin.link().send(Envelope.newBuilder().setChange(c).build(), false);
+        store(id, c);
+    }
+
+    /** Test helper: how many of this item a player's newest save holds. */
+    int countInSave(UUID id, org.bukkit.Material m) {
+        Change cur = load(id);
+        if (cur == null || cur.getPlayer().getInventory().isEmpty()) return 0;
+        int n = 0;
+        for (ItemStack s : ItemStack.deserializeItemsFromBytes(cur.getPlayer().getInventory().toByteArray()))
+            if (s != null && s.getType() == m) n += s.getAmount();
+        return n;
+    }
+
     /** Every few seconds. */
     void tick() {
         for (Player p : Bukkit.getOnlinePlayers()) send(p);
