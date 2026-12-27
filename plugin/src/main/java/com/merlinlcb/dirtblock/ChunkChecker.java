@@ -282,6 +282,7 @@ final class ChunkChecker {
         ChunkSnapshot snap = c.getChunkSnapshot(false, false, false);
         Map<Integer, BlockStamps.Rec> stamps = plugin.stamps().all(c);
         List<Held> held = held(c);
+        String key = worldKey(c.getWorld());
         int minSection = c.getWorld().getMinHeight() >> 4, maxSection = c.getWorld().getMaxHeight() >> 4;
         async(() -> {
             List<Integer> differ = new ArrayList<>();
@@ -294,7 +295,7 @@ final class ChunkChecker {
             if (differ.isEmpty() && !containersDiffer) return;
             sectionsDiffered += differ.size();
             ChunkSections out = sections(snap, stamps, differ, me, cc.getHomeId(), cc.getDimension(), cc.getX(), cc.getZ(), false,
-                    containersDiffer ? held : List.of());
+                    containersDiffer ? held : List.of()).toBuilder().setWorldKey(key).build();
             plugin.link().send(Envelope.newBuilder().setSections(out).build(), true);
         });
     }
@@ -308,9 +309,18 @@ final class ChunkChecker {
         Chunk c = w.getChunkAt(cs.getX(), cs.getZ());
         int mended = 0;
         List<Integer> ys = new ArrayList<>();
+        // Blocks no player changed (no stamp at either home) are the world generator's, or a change
+        // the watcher missed. Take them only from a home with the same world, and only a few per
+        // chunk: a mismatched world would otherwise pour its terrain over this one.
+        boolean sameWorld = cs.getWorldKey().isEmpty() || cs.getWorldKey().equals(worldKey(w));
+        if (!sameWorld) warnWorld(cs.getHomeId(), cs.getWorldKey(), worldKey(w));
+        int loose = 0;
+        if (sameWorld) for (Section sec : cs.getSectionsList()) loose += mend(c, cs, sec, me, true, true);
+        boolean takeLoose = sameWorld && loose <= MAX_UNSTAMPED;
+        if (sameWorld && !takeLoose) warnMany(cs.getHomeId(), cs.getDimension(), cs.getX(), cs.getZ(), loose);
         for (Section sec : cs.getSectionsList()) {
             ys.add(sec.getY());
-            mended += mend(c, cs, sec, me);
+            mended += mend(c, cs, sec, me, takeLoose, false);
         }
         int boxes = cs.getContainersCount() > 0 ? mendContainers(c, cs, me) : 0;
         if (boxes > 0) {
@@ -332,13 +342,47 @@ final class ChunkChecker {
         ChunkSnapshot snap = c.getChunkSnapshot(false, false, false);
         Map<Integer, BlockStamps.Rec> stamps = plugin.stamps().all(c);
         List<Held> held = cs.getContainersCount() > 0 ? held(c) : List.of();
+        String key = worldKey(c.getWorld());
         async(() -> {
-            ChunkSections out = sections(snap, stamps, ys, me, cs.getHomeId(), cs.getDimension(), cs.getX(), cs.getZ(), true, held);
+            ChunkSections out = sections(snap, stamps, ys, me, cs.getHomeId(), cs.getDimension(), cs.getX(), cs.getZ(), true, held)
+                    .toBuilder().setWorldKey(key).build();
             plugin.link().send(Envelope.newBuilder().setSections(out).build(), true);
         });
     }
 
-    private int mend(Chunk c, ChunkSections cs, Section sec, String me) {
+    /** Most blocks without a stamp taken from another home in one chunk: more means the worlds differ. */
+    static final int MAX_UNSTAMPED = 512;
+    private final Set<String> warned = new java.util.HashSet<>();
+    private final Map<World, String> keys = new HashMap<>();
+
+    /** The world's seed and generator, which decide its untouched terrain. Main thread. */
+    String worldKey(World w) {
+        return keys.computeIfAbsent(w, x -> {
+            @SuppressWarnings("deprecation") String type = String.valueOf(x.getWorldType());
+            String gen = x.getGenerator() == null ? "vanilla" : x.getGenerator().getClass().getName();
+            return x.getSeed() + "/" + type + "/" + gen;
+        });
+    }
+
+    private void warnWorld(String home, String theirs, String ours) {
+        if (!warned.add("world " + home + " " + theirs)) return;
+        String msg = home + "'s world was made with another seed or generator (" + theirs + "; here " + ours
+                + "): only player changes are taken from it, never its terrain. Its world copy was probably never put in place.";
+        plugin.getLogger().warning(msg);
+        for (Player p : Bukkit.getOnlinePlayers()) if (p.isOp()) p.sendMessage(net.kyori.adventure.text.Component.text("[Dirtblock] " + msg, net.kyori.adventure.text.format.NamedTextColor.RED));
+    }
+
+    private void warnMany(String home, String dim, int x, int z, int n) {
+        String msg = "Chunk " + x + "," + z + " (" + dim + ") differs from " + home + " in " + n
+                + " blocks no player changed: not mended, the worlds may differ there.";
+        if (warned.add("many " + home + " " + dim + " " + x + " " + z)) plugin.getLogger().warning(msg);
+    }
+
+    /**
+     * Take another home's block where its stamp is later. Blocks with no stamp at either home are
+     * taken only if {@code loose}. With {@code dry}, nothing changes: the count is of loose blocks it would take.
+     */
+    private int mend(Chunk c, ChunkSections cs, Section sec, String me, boolean loose, boolean dry) {
         if (sec.getBlocks().size() != 8192) return 0;
         Map<Integer, Stamp> theirStamps = new HashMap<>();
         for (BlockStamp bs : sec.getStampsList()) {
@@ -364,6 +408,12 @@ final class ChunkChecker {
             Stamp ours = rec == null ? null : rec.stamp();
             int cmp = compare(theirs, ours);
             if (cmp < 0 || (cmp == 0 && !theyWinTies)) continue;
+            boolean unstamped = theirs == null && ours == null;
+            if (dry) {
+                if (unstamped) n++;
+                continue;
+            }
+            if (unstamped && !loose) continue;
             BlockData data;
             try {
                 data = Bukkit.createBlockData(palette.get(p));

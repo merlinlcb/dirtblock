@@ -323,6 +323,7 @@ message ChunkSections {
   repeated Section sections = 7;
   repeated string homes = 8;          // Home ids for the stamps below
   repeated ContainerState containers = 9;  // When the container hashes differ: contents, later stamp wins
+  string world_key = 10;              // The sender's world seed and generator: unstamped blocks are taken only from the same world
 }
 message ContainerState {
   int32 index = 1;                    // (y << 8) | (z << 4) | x, as for BlockStamp (y is the world y)
