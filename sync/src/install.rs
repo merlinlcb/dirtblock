@@ -273,7 +273,7 @@ fn place(dir: &Path, w: &Wanted) -> Result<()> {
             return place_config(dir, w);
         }
         tracing::warn!(file = %target.display(), "an installed plugin was altered; replacing it");
-        std::fs::remove_file(&target)?;
+        remove_file(&target)?;
     }
     let tmp = dir.join(format!(".{}.tmp", w.inst.file_name()));
     std::fs::copy(&w.jar, &tmp).with_context(|| format!("copying {}", w.jar.display()))?;
@@ -299,12 +299,25 @@ fn place_config(dir: &Path, w: &Wanted) -> Result<()> {
     Ok(())
 }
 
+/// On Windows a jar stays locked until the game's Java process has fully exited, which can be a
+/// moment after its link closes: try again for a few seconds.
+fn remove_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    for _ in 0..20 {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::thread::sleep(std::time::Duration::from_millis(250)),
+            r => return r,
+        }
+    }
+    std::fs::remove_file(path)
+}
+
 fn remove_others(dir: &Path, keep: &BTreeSet<String>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if name.starts_with(PREFIX) && name.ends_with(".jar") && !keep.contains(&name) {
-            if let Err(err) = std::fs::remove_file(e.path()) {
+            if let Err(err) = remove_file(&e.path()) {
                 tracing::error!(file = %name, "could not remove: {err}");
             }
         }

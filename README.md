@@ -116,6 +116,12 @@ cd sync && cargo build --release          # sync/target/release/dirtblock-sync
 cd plugin && ./gradlew build              # plugin/build/libs/dirtblock-0.1.0.jar (needs JDK 25)
 ```
 
+Linux, macOS and Windows. On Windows build natively (`cargo build --release`, `gradlew.bat build`),
+or from Linux with MinGW: `cargo build --release --target x86_64-pc-windows-gnu` (a debug build
+fails to link there; that is a MinGW limit). Stop the sync service with Ctrl-C on Windows; a
+service manager's stop works on Linux. The end-to-end tests in `.test/` are bash scripts and run
+on Linux only.
+
 ## Run one home
 
 1. Paper 26.3 with `online-mode=true` and the plugin in `plugins/`. The homes that start the

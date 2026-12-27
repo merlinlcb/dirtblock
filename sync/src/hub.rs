@@ -2129,7 +2129,8 @@ impl Hub {
         let Some(info) = st.snaps.install.clone() else { return };
         let Some(zh) = snapshot::hash_of(&info.zip_sha256) else { return };
         let path = self.files.path(&zh);
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        // Not canonicalize: on Windows that gives a \\?\ path, which Java does not read.
+        let path = std::path::absolute(&path).unwrap_or(path);
         let mut covers = info.covers.clone();
         covers.remove(&self.home_id);
         let env = Envelope { body: Some(Body::Notice(pb::PluginNotice { install_zip: path.display().to_string(), install_covers: covers, ..Default::default() })) };
