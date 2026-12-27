@@ -81,6 +81,8 @@ final class PluginVotes implements Listener {
         PluginRequest.Builder wl = PluginRequest.newBuilder().setKind("wlseed");
         for (OfflinePlayer p : Bukkit.getWhitelistedPlayers()) wl.addOps(opEntry(p.getUniqueId(), p.getName()));
         plugin.link().send(Envelope.newBuilder().setRequest(wl).build(), true);
+        // And its bans, game rules, difficulty and border: the first time, they join the shared settings.
+        plugin.link().send(Envelope.newBuilder().setRequest(plugin.settings().seed()).build(), true);
     }
 
     /** The sync service keeps the shared whitelist; until it has sent one, /whitelist works as usual. */
@@ -262,6 +264,10 @@ final class PluginVotes implements Listener {
         }
         if (n.getWhitelistAnswer()) {
             applyWhitelist(n.getWhitelistList());
+            return;
+        }
+        if (n.getSettingsAnswer()) {
+            plugin.settings().apply(n.getSettingsList());
             return;
         }
         if (n.getRequestId() == 0 && !n.getLinesList().isEmpty()) askOpen(); // a new proposal or vote: refresh soon
@@ -500,6 +506,12 @@ final class PluginVotes implements Listener {
         setPlayer(r, p);
         send(sender, r);
         return true;
+    }
+
+    /** Send a request for this sender (as a player, if one), whose answer goes back to them. */
+    void ask(CommandSender sender, PluginRequest.Builder r) {
+        if (sender instanceof Player p) setPlayer(r, p);
+        send(sender, r);
     }
 
     private void send(CommandSender sender, PluginRequest.Builder r) {

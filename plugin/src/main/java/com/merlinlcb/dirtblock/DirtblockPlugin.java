@@ -36,6 +36,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private Clashes clashes;
     private ChunkChecker checker;
     private PluginVotes votes;
+    private SharedSettings settings;
     private Backups backups;
     private Rollback rollback;
     private SharedSigns signs;
@@ -59,6 +60,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     String jarPath() { return getFile().getAbsolutePath(); }
     RemotePlayers remote() { return remote; }
     PluginVotes votes() { return votes; }
+    SharedSettings settings() { return settings; }
     Maintenance maintenance() { return maintenance; }
     Applied applied() { return applied; }
     Snapshots snapshots() { return snapshots; }
@@ -155,6 +157,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         backups = new Backups(this);
         rollback = new Rollback(this);
         votes = new PluginVotes(this);
+        settings = new SharedSettings(this);
         snapshots = new Snapshots(this);
         getServer().getPluginManager().registerEvents(votes, this);
         getServer().getPluginManager().registerEvents(this, this);

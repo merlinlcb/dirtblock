@@ -29,15 +29,16 @@ import java.util.UUID;
  * (/gamemode creative Saia, /kill Saia, /op Saia) is not run here: it goes to that player's home,
  * which runs it and sends back what it printed. /dirtblock run <home> <command> sends any command.
  * The other home runs it only if the sender is an op there too, so being op at one home gives no
- * power at another. /tp <player at another home> just moves you to where they stand. /ban and
- * the like run here too. The whitelist is shared: /whitelist add|remove here reaches every home. /op and /deop are votes among all ops instead (PluginVotes).
+ * power at another. /tp <player at another home> just moves you to where they stand. /kick
+ * runs here too. The whitelist, bans, game rules, difficulty, world border and spawn are shared
+ * (PluginVotes, SharedSettings): changed here, they change at every home. /op and /deop are votes among all ops instead (PluginVotes).
  */
 final class RemoteCommands implements Listener {
     /** Commands this home always handles itself. */
     private static final Set<String> LOCAL = Set.of("dirtblock", "db", "reregister", "msg", "tell", "w", "me", "say", "list", "whisper", "teammsg", "tm");
 
     /** Who may play and with what rights: run here as usual, and also at the player's home. */
-    private static final Set<String> ACCESS = Set.of("whitelist", "ban", "pardon", "kick");
+    private static final Set<String> ACCESS = Set.of("whitelist", "ban", "pardon", "kick"); // whitelist and bans: when not shared yet
 
     private final DirtblockPlugin plugin;
 
@@ -65,6 +66,7 @@ final class RemoteCommands implements Listener {
         if (label.contains(":")) label = label.substring(label.indexOf(':') + 1);
         if (plugin.votes().opCommand(sender, label, w)) return true; // ops are shared: a vote
         if (label.equals("whitelist") && plugin.votes().whitelistCommand(sender, w)) return false; // shared: run here, then sent everywhere
+        if (plugin.settings().command(sender, label)) return false; // bans, game rules, ...: the same
         if (w.length < 2) return false;
         if (LOCAL.contains(label)) return false;
         RemotePlayers remote = plugin.remote();
