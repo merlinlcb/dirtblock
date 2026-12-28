@@ -1,3 +1,15 @@
+<p align="center">
+  <img src="docs/banner.svg" alt="Dirtblock: one Minecraft world, shared by many homes" width="100%">
+</p>
+
+<p align="center">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-36d399?style=flat-square&labelColor=0e1614">
+  <img alt="Paper 26.3" src="https://img.shields.io/badge/paper-26.3-22b6c3?style=flat-square&labelColor=0e1614">
+  <img alt="Java 25" src="https://img.shields.io/badge/java-25-fbbf24?style=flat-square&labelColor=0e1614">
+  <img alt="Rust + iroh" src="https://img.shields.io/badge/sync-rust%20%2B%20iroh-36d399?style=flat-square&labelColor=0e1614">
+  <img alt="Linux and Windows" src="https://img.shields.io/badge/runs%20on-linux%20%7C%20windows-9fb3ab?style=flat-square&labelColor=0e1614">
+</p>
+
 # Dirtblock
 
 One Minecraft world shared by several homes. Every home runs a full Paper server with the whole
@@ -102,14 +114,14 @@ other homes are tab-list entries, with their skin and their home in gray after t
 footer names them too (`.test/e2e/tablist.sh`). A remote player shows in the world wherever this
 home has the chunk loaded, and appears as soon as a chunk loads (a player walking up to them).
 
-## Parts
+## >_ Parts
 
 - `sync/`: the sync service (Rust, iroh). It connects to other homes by public key, with a relay
   when a direct link fails, and talks to its own Paper server on `127.0.0.1`.
 - `plugin/`: the Paper plugin (Java 25, Paper 26.3).
 - `proto/dirtblock.proto`: the frames both sides use.
 
-## Build
+## >_ Build
 
 ```sh
 cd sync && cargo build --release          # sync/target/release/dirtblock-sync
@@ -122,7 +134,7 @@ fails to link there; that is a MinGW limit). Stop the sync service with Ctrl-C o
 service manager's stop works on Linux. The end-to-end tests in `.test/` are bash scripts and run
 on Linux only.
 
-## Run one home
+## >_ Run one home
 
 1. Paper 26.3 with `online-mode=true` and the plugin in `plugins/`. The homes that start the
    world together need the same world, so start from a copy of it. A home that joins later can
@@ -152,7 +164,7 @@ on Linux only.
 `/dirtblock status` shows whether the server is linked and who is playing at other homes.
 `/dirtblock getblock|setblock|drop|say` are test helpers.
 
-## Hosts and invites
+## >_ Hosts and invites
 
 The hosts are the homes that share the world. The host list is signed and versioned, and kept in
 `data_dir/hosts.pb`. On first start it is made from `peers`; after that `peers` is ignored and the
@@ -185,7 +197,7 @@ list changes only by a vote of the hosts.
   after votes that came after it, the plugin counts are redone, and an approval that no longer
   holds is withdrawn with a notice (before it was installed, it is not installed).
 
-## World copies for joining homes
+## >_ World copies for joining homes
 
 A joining home starts from a copy of the world instead of replaying the whole log.
 
@@ -205,7 +217,7 @@ A joining home starts from a copy of the world instead of replaying the whole lo
 - Blocks changed by players at the new home before it joins are in its log, and are shared once it
   joins. Join before building there.
 
-## Plugins by vote
+## >_ Plugins by vote
 
 Every home runs the same extra plugins. A plugin goes in or out only by a vote of the hosts.
 
@@ -233,13 +245,13 @@ Every home runs the same extra plugins. A plugin goes in or out only by a vote o
   `startup_timeout_secs` (default 300) is how long a start may stay quiet before it counts as
   failed. `skip_plugins = ["Name"]` leaves a plugin out at this home.
 
-## Updates
+## >_ Updates
 
 A signed release of the plugin and the sync program spreads to every home, and the homes update
 themselves one at a time, each waiting for the one ahead to be back and synced: see
 [docs/updates.md](docs/updates.md). `./release.sh "notes"` builds and sends one.
 
-## Chests, drops and inventories
+## >_ Chests, drops and inventories
 
 **Containers.** Chests, barrels, furnaces, hoppers and every other block that holds items are
 shared. A change at one home goes out as the slots that changed. Other homes apply it as "take
@@ -300,7 +312,7 @@ taken back from an offline player's save after a crash, and one kept by a player
 **Upgrade the game plugin and the sync service together.** The sync service drops fields it does
 not know, so an older one would silently strip new kinds of change.
 
-## Mobs, crops and machines
+## >_ Mobs, crops and machines
 
 **Who runs a chunk.** Each chunk is run by the home of the nearest player (within 192 blocks).
 That home runs its mobs, crops and machines; every other home copies the result. Every home works
@@ -363,7 +375,7 @@ from the other home kills a mob there, crops grow at one home and match, a hoppe
 items once, and killing the home that runs the farm lets the other carry on (and the first, back
 from its save, doesn't bring killed mobs back).
 
-## Many homes
+## >_ Many homes
 
 Every home connects straight to every other home it knows (`peers` in `dirtblock-sync.toml`).
 Homes that are offline are tried again in the background, so a home can stop and start at any
@@ -409,7 +421,7 @@ up. Chest contents (stored as differences) and votes, host lists, invites, claim
 never trimmed. `/dirtblock compact` trims now and says how much it saved
 (`.test/e2e/compact.sh`; the design and what is left are in [docs/compaction.md](docs/compaction.md)).
 
-## Maintenance mode
+## >_ Maintenance mode
 
 Each home hears from the others every few seconds. If a home hears from none of them for
 `pause_after_secs` (default 20), it checks its own internet by connecting to the addresses in
@@ -445,7 +457,7 @@ settles to; homes holding the same world print the same line (stop the service f
 this home's links to look like a lost connection, and `clock_offset_ms` shifts its clock.
 Leave it off on real homes.
 
-## Player homes and protected areas
+## >_ Player homes and protected areas
 
 The first home a player joins becomes their home. That home records the account UUID, signs the
 record and shares it. If two homes register the same new player during a split, the earlier record
@@ -477,3 +489,9 @@ no vote is needed. The owner's own server never seals it.
 | Contact back | The homes swap missed changes. Once that home has caught this one up, the area opens. |
 
 Players registered to the area's home are let through as usual, even while their home is down.
+
+## >_ License
+
+MIT, see [LICENSE](LICENSE). Every library Dirtblock uses is under a permissive license (MIT,
+Apache-2.0, BSD, ISC, Zlib, Unicode or CDLA-Permissive). Minecraft and Paper are not part of
+this repository.
