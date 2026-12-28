@@ -54,4 +54,21 @@ final class Ids {
             return null;
         }
     }
+
+    /** A name as Adventure JSON (a nickname), or the plain name if there is none or it does not parse. */
+    static net.kyori.adventure.text.Component component(String json, String name) {
+        if (json == null || json.isEmpty()) return net.kyori.adventure.text.Component.text(name);
+        try {
+            return net.kyori.adventure.text.serializer.gson.GsonComponentSerializer.gson().deserialize(json);
+        } catch (RuntimeException e) {
+            return net.kyori.adventure.text.Component.text(name);
+        }
+    }
+
+    /** A player's display name as Adventure JSON, or "" when it is just their name. */
+    static String display(org.bukkit.entity.Player p) {
+        net.kyori.adventure.text.Component d = p.displayName();
+        if (d.equals(net.kyori.adventure.text.Component.text(p.getName()))) return "";
+        return net.kyori.adventure.text.serializer.gson.GsonComponentSerializer.gson().serialize(d);
+    }
 }

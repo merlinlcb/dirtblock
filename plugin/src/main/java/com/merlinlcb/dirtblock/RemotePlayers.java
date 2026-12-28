@@ -40,7 +40,8 @@ import java.util.UUID;
 final class RemotePlayers implements Listener {
     static final String TAG = "dirtblock-remote";
 
-    private record Info(String name, String home, String skinValue, String skinSignature) {}
+    /** display: the name as shown at their home (a nickname); hidden: vanished there, so not shown here. */
+    private record Info(String name, String home, String skinValue, String skinSignature, Component display, boolean hidden) {}
 
     /** Read off the main thread too (a login is checked before the player joins). */
     private final Map<UUID, Info> info = new java.util.concurrent.ConcurrentHashMap<>();
@@ -57,13 +58,13 @@ final class RemotePlayers implements Listener {
     }
 
     private static TabList.Entry entry(UUID id, Info i) {
-        return new TabList.Entry(id, i.name, Component.text(i.name)
+        return new TabList.Entry(id, i.name, i.display
                 .append(Component.text(" (" + i.home + ")", NamedTextColor.GRAY)), i.skinValue, i.skinSignature);
     }
 
     private List<TabList.Entry> entries() {
         List<TabList.Entry> out = new ArrayList<>();
-        info.forEach((id, i) -> out.add(entry(id, i)));
+        info.forEach((id, i) -> { if (!i.hidden) out.add(entry(id, i)); });
         return out;
     }
 
@@ -159,7 +160,7 @@ final class RemotePlayers implements Listener {
     }
 
     int count() {
-        return info.size();
+        return (int) info.values().stream().filter(i -> !i.hidden).count();
     }
 
     Map<UUID, String> list() {
@@ -171,11 +172,11 @@ final class RemotePlayers implements Listener {
     /** The server list counts and names players at every home, not just this one. */
     @EventHandler
     public void onPing(PaperServerListPingEvent e) {
-        if (info.isEmpty()) return;
-        e.setNumPlayers(e.getNumPlayers() + info.size());
+        if (count() == 0) return;
+        e.setNumPlayers(e.getNumPlayers() + count());
         if (e.shouldHidePlayers()) return;
         info.forEach((id, i) -> {
-            if (e.getListedPlayers().size() < 12) {
+            if (!i.hidden && e.getListedPlayers().size() < 12) {
                 e.getListedPlayers().add(new PaperServerListPingEvent.ListedPlayerInfo(i.name + " (" + i.home + ")", id));
             }
         });
@@ -214,17 +215,18 @@ final class RemotePlayers implements Listener {
     }
 
     private void showFooter(Player p) {
-        if (info.isEmpty()) {
+        if (count() == 0) {
             p.sendPlayerListFooter(Component.empty());
             return;
         }
         Map<String, StringBuilder> byHome = new TreeMap<>();
         info.values().forEach(i -> {
+            if (i.hidden) return;
             StringBuilder b = byHome.computeIfAbsent(i.home, h -> new StringBuilder());
             if (!b.isEmpty()) b.append(", ");
             b.append(i.name);
         });
-        Component footer = Component.text(info.size() + " playing at other homes", NamedTextColor.GRAY);
+        Component footer = Component.text(count() + " playing at other homes", NamedTextColor.GRAY);
         for (Map.Entry<String, StringBuilder> e : byHome.entrySet()) {
             footer = footer.append(Component.newline())
                     .append(Component.text(e.getKey() + ": ", NamedTextColor.DARK_GREEN))
@@ -256,11 +258,19 @@ final class RemotePlayers implements Listener {
             return;
         }
         if (Bukkit.getPlayer(id) != null) return; // The same account is playing here.
-        Info next = new Info(p.getName(), p.getHomeId(), p.getSkinValue(), p.getSkinSignature());
+        Info next = new Info(p.getName(), p.getHomeId(), p.getSkinValue(), p.getSkinSignature(),
+                Ids.component(p.getDisplay(), p.getName()), p.getHidden());
         Info prev = info.put(id, next);
         if (!next.equals(prev)) {
             refreshFooters();
+            if (next.hidden) {
+                untab(List.of(id));
+                despawn(id);
+                return;
+            }
             tab.add(new ArrayList<>(Bukkit.getOnlinePlayers()), List.of(entry(id, next)));
+            PlayerPose last = lastPose.get(id);
+            if (prev != null && prev.hidden && last != null) pose(last); // shown again: where they stand
         }
         Mannequin m = shown.get(id);
         if (m != null && !next.equals(prev)) dress(m, id, next);
@@ -277,7 +287,7 @@ final class RemotePlayers implements Listener {
         spots.put(id, new Spot(i.home, w, p.getX(), p.getY(), p.getZ()));
         lastPose.put(id, p);
         Mannequin m = shown.get(id);
-        if (p.getGameMode().equals("SPECTATOR")) {
+        if (p.getGameMode().equals("SPECTATOR") || i.hidden) {
             // Spectators are invisible and untouchable: show nothing.
             if (m != null) despawn(id);
             return;
@@ -426,7 +436,7 @@ final class RemotePlayers implements Listener {
                     i.skinSignature.isEmpty() ? null : i.skinSignature));
         }
         m.setProfile(b.build());
-        m.customName(Component.text(i.name));
+        m.customName(i.display);
         m.setCustomNameVisible(true);
         m.setDescription(Component.text("at " + i.home, NamedTextColor.GRAY));
     }

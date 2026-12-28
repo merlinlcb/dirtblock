@@ -93,11 +93,38 @@ final class LocalWatcher implements Listener {
         lastGear.remove(id);
     }
 
+    /** Players a plugin hid from other homes (DirtblockApi.setHidden). */
+    private final java.util.Set<UUID> apiHidden = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** The nickname and hidden flag last sent per player, to resend presence when they change. */
+    private final Map<UUID, String> lastLook = new HashMap<>();
+
+    void setHidden(Player p, boolean hidden) {
+        if (hidden ? apiHidden.add(p.getUniqueId()) : apiHidden.remove(p.getUniqueId())) sendPresence(p, true);
+    }
+
+    /** Vanished: hidden by a plugin through the API or by the usual "vanished" metadata. */
+    private boolean hidden(Player p) {
+        if (apiHidden.contains(p.getUniqueId())) return true;
+        for (org.bukkit.metadata.MetadataValue v : p.getMetadata("vanished")) if (v.asBoolean()) return true;
+        return false;
+    }
+
+    private String look(Player p) {
+        return Ids.display(p) + "|" + hidden(p);
+    }
+
     void sendPresence(Player p, boolean online) {
         PlayerPresence.Builder b = PlayerPresence.newBuilder()
                 .setPlayerId(Ids.bytes(p.getUniqueId()))
                 .setName(p.getName())
                 .setOnline(online);
+        if (online) {
+            b.setDisplay(Ids.display(p)).setHidden(hidden(p));
+            lastLook.put(p.getUniqueId(), look(p));
+        } else {
+            lastLook.remove(p.getUniqueId());
+            apiHidden.remove(p.getUniqueId());
+        }
         for (ProfileProperty prop : p.getPlayerProfile().getProperties()) {
             if (prop.getName().equals("textures")) {
                 b.setSkinValue(prop.getValue());
@@ -122,6 +149,7 @@ final class LocalWatcher implements Listener {
         boolean refresh = tick % 40 == 0;
         boolean gear = tick % 5 == 0;
         for (Player p : Bukkit.getOnlinePlayers()) {
+            if (refresh && !look(p).equals(lastLook.get(p.getUniqueId()))) sendPresence(p, true); // new nickname, vanished
             if (p.isDead()) continue; // on the respawn screen: other homes showed the death; nothing to place
             UUID id = p.getUniqueId();
             Location l = p.getLocation();
@@ -169,12 +197,16 @@ final class LocalWatcher implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onChat(AsyncChatEvent e) {
         String text = PlainTextComponentSerializer.plainText().serialize(e.message());
-        sendChat(e.getPlayer().getUniqueId(), e.getPlayer().getName(), text);
+        sendChat(e.getPlayer().getUniqueId(), e.getPlayer().getName(), text, Ids.display(e.getPlayer()));
     }
 
     void sendChat(UUID id, String name, String text) {
+        sendChat(id, name, text, "");
+    }
+
+    void sendChat(UUID id, String name, String text, String display) {
         Change.Builder c = Change.newBuilder()
-                .setChat(ChatMessage.newBuilder().setText(text).setPlayerName(name));
+                .setChat(ChatMessage.newBuilder().setText(text).setPlayerName(name).setDisplay(display));
         if (id != null) c.setPlayerId(Ids.bytes(id));
         plugin.link().send(Envelope.newBuilder().setChange(c).build(), false);
     }

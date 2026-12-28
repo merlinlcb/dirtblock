@@ -35,6 +35,7 @@ message Change {
     WhitelistChange wl = 23;    // An op (or a home's console) adds or removes a player on the shared whitelist
     SettingSeed set_seed = 24;  // The shared settings (bans, game rules, ...) a home had when they began there
     SettingChange set = 25;     // An op (or a home's console) changes shared settings
+    PluginData data = 26;       // Another plugin's own shared data (DirtblockApi.publish)
   }
 }
 // One op on the shared list, and the home they play at (whose votes speak for them).
@@ -141,7 +142,11 @@ message PlayerSave {
 message ChatMessage {
   string text = 1;
   string player_name = 2;     // Shown in chat; player_id stays the identity
+  string display = 3;         // The name as shown at the player's home (a nickname), Adventure JSON; empty: player_name
 }
+
+// Data another plugin shares through Dirtblock: kept, sent to every home and caught up like any change.
+message PluginData { string channel = 1; bytes payload = 2; }
 // A player's home. The first record made for a player wins (earliest stamp); a moved record
 // (/reregister) replaces it, and the latest moved record wins.
 message PlayerHome {
@@ -198,6 +203,8 @@ message PlayerPresence {
   string skin_value = 4;      // Mojang "textures" property, base64
   string skin_signature = 5;
   string home_id = 6;         // The home the player is connected to
+  string display = 7;         // A nickname set by a plugin, Adventure JSON; empty: the name
+  bool hidden = 8;            // Vanished (a plugin hid them): no mannequin, tab entry or count at other homes
 }
 
 // Plugins and hosts

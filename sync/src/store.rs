@@ -279,7 +279,7 @@ mod tests {
             stamp: Some(Stamp { time_ms: t, counter: 0, home_id: home.into() }),
             home_seq: seq,
             player_id: vec![],
-            body: Some(Body::Chat(ChatMessage { text: format!("{home}{seq}"), player_name: String::new() })),
+            body: Some(Body::Chat(ChatMessage { text: format!("{home}{seq}"), player_name: String::new(), ..Default::default() })),
         }
     }
 

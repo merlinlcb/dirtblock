@@ -26,6 +26,7 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     private final Perf perf = new Perf();
     private RemotePlayers remote;
     private LocalWatcher watcher;
+    private DirtblockApi api;
     private SharedItems items;
     private Applied applied;
     /** Own changes the sync service sent back after a crash. */
@@ -77,6 +78,9 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
     BlockStamps stamps() { return stamps; }
     SharedItems items() { return items; }
     LocalWatcher watcher() { return watcher; }
+
+    /** For other plugins: see DirtblockApi. */
+    public DirtblockApi api() { return api; }
     ChunkChecker checker() { return checker; }
     SharedContainers containers() { return containers; }
     PlayerSaves saves() { return saves; }
@@ -112,6 +116,8 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         clashes = new Clashes(this, getDataFolder().toPath());
         checker = new ChunkChecker(this, getDataFolder().toPath());
         watcher = new LocalWatcher(this);
+        api = new DirtblockApi(this);
+        getServer().getServicesManager().register(DirtblockApi.class, api, this, org.bukkit.plugin.ServicePriority.Normal);
         applied = new Applied(getDataFolder().toPath().resolve("applied.properties"), getLogger());
         link = new SyncLink(getConfig().getInt("sync-port", 25580), getLogger(),
                 () -> Envelope.newBuilder().setHave(applied.have()).build(),
@@ -190,6 +196,12 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
         if (remote != null) remote.clear();
         saveState();
         if (applied != null) applied.save(); // a clean stop saves the whole world: no need to lag
+    }
+
+    /** Another plugin stopped: drop its shared-data handlers. */
+    @EventHandler
+    public void onPluginDisable(org.bukkit.event.server.PluginDisableEvent e) {
+        if (api != null && e.getPlugin() != this) api.pluginDisabled(e.getPlugin());
     }
 
     /** What the world holds from other homes is saved alongside the world itself. */
@@ -317,8 +329,14 @@ public final class DirtblockPlugin extends JavaPlugin implements Listener {
                 if (System.currentTimeMillis() - c.getStamp().getTimeMs() > OLD_CHAT_MS) return;
                 String name = c.getChat().getPlayerName();
                 String text = c.getChat().getText();
-                getServer().sendMessage(Component.text(name.isEmpty() ? text : "<" + name + "> " + text));
+                if (name.isEmpty()) {
+                    getServer().sendMessage(Component.text(text));
+                } else {
+                    Component who = Ids.component(c.getChat().getDisplay(), name);
+                    getServer().sendMessage(Component.text("<").append(who).append(Component.text("> " + text)));
+                }
             }
+            case DATA -> api.deliver(c.getStamp().getHomeId(), c.getData());
             default -> {}
         }
     }

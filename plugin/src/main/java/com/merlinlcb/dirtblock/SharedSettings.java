@@ -44,8 +44,8 @@ final class SharedSettings {
     /** Which settings a command can change: the key prefix, or null if none. */
     private static String prefixOf(String label) {
         return switch (label) {
-            case "ban", "pardon" -> "ban:";
-            case "ban-ip", "pardon-ip" -> "banip:";
+            case "ban", "pardon", "unban", "tempban" -> "ban:"; // unban, tempban: plugins such as Merlin
+            case "ban-ip", "pardon-ip", "unban-ip", "unbanip" -> "banip:";
             case "gamerule" -> "gamerule:";
             case "difficulty" -> "difficulty";
             case "worldborder" -> "border:";

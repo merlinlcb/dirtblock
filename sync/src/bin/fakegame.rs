@@ -34,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
             player_id: pid.clone(), name: "Tester".into(), online: true, ..Default::default() })) })).await?;
         s.write_all(&send(Envelope { body: Some(Body::Change(pb::Change {
             player_id: pid.clone(),
-            body: Some(pb::change::Body::Chat(pb::ChatMessage { text, player_name: "Tester".into() })),
+            body: Some(pb::change::Body::Chat(pb::ChatMessage { text, player_name: "Tester".into(), ..Default::default() })),
             ..Default::default() })) })).await?;
         s.write_all(&send(Envelope { body: Some(Body::Pose(pb::PlayerPose {
             player_id: pid, dimension: "minecraft:overworld".into(), x: 1.5, y: -50.0, z: -3.0,
